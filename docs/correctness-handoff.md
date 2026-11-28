@@ -184,19 +184,34 @@ Do not weaken these without new evidence.
   Any other call leaves no binding, however qualified and in the root SQL
   or a view: no request carries what a user function executes or the
   relations its body reads, and the refused built-ins read an object they
-  name (`GET_DDL`), a stage, the account, the session or a model. A quoted
-  call spelled as a built-in (`"RANDOM"()`) is that built-in, for the
-  Volatile check too. Regressions: `snowflake_function_binding.rs` and the
-  `physical_binding` unit tests. The binding version stays v5 (only
-  bindings are refused; `bindings_recorded_before_272_stay_safe`).
-  Sequence names are not bound (uncaptured).
+  name (`GET_DDL`), a stage, the account, the session or a model, draw a
+  random value Volatile evaluation does not gate (`ENCRYPT`), or are not
+  filed by the reference at all (refused by default). A week date part of
+  `DATE_TRUNC`, `DATE_PART`, `EXTRACT`, `LAST_DAY` or `DATEDIFF`, and the
+  non-ISO week functions, leave no binding: `WEEK_START` and
+  `WEEK_OF_YEAR_POLICY` decide them. A quoted call spelled as a built-in
+  (`"RANDOM"()`) is that built-in, for the Volatile check too. A
+  RegisterClone copy is judged by the same binding check on its first
+  submit (#271), so a copy over a user function rebuilds there. Regressions:
+  `snowflake_function_binding.rs` and the `physical_binding` unit tests.
+  The binding version stays v5 (only bindings are refused;
+  `bindings_recorded_before_272_stay_safe`). Sequence names are not bound
+  (uncaptured).
+  **Open:** other session parameters that change a built-in's or a cast's
+  result (`TIMEZONE` for `TIMESTAMP_LTZ`, `TIMESTAMP_TYPE_MAPPING`, the
+  date, time, timestamp and binary input and output formats) are not in the
+  request, so two targets' sessions are assumed to share them.
   **Open (#272):** no request carries a function's definition (pinned
   Fusion sends no function node to State and reports functions in neither
   `tables` nor `query_dependencies`), so a model calling a user function,
   such as a dbt function node, is never copied across targets, and its own
   Target relation still reuses its build after the function's definition,
-  or a table its body reads, changes. Hosted's behavior in these cases is
-  not captured.
+  or a table its body reads, changes: a known risk of stale rows after a
+  body-only change, kept so unchanged runs reuse. The intended rule is to
+  reuse when the deployed function's fingerprint and the inputs it read
+  match what the model's build used; whether the client can supply that
+  evidence, and hosted's behavior for an identical redeploy and a
+  body-only change, are captured on #272.
 - **RegisterClone copies are judged over the build they hold (#271).** A
   client-requested copy records no inputs. Before #271 its post-copy submit
   was judged with its own inputs at the copy's epoch, so this server reused

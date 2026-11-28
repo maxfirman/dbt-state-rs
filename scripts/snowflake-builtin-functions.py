@@ -28,16 +28,15 @@ OUT = (
 )
 REFERENCE = "https://docs.snowflake.com/en/sql-reference/functions-all"
 
-# Categories whose functions read only their arguments (and, for data
-# generation, a random source: Volatile evaluation judges those).
+# Categories whose functions read only their arguments. Data generation and
+# encryption are not among them: their random sources are admitted only as
+# Volatile evaluation's (`RANDOM_SOURCES`).
 ARGUMENT_ONLY = {
     "Aggregate functions",
     "Bitwise expression functions",
     "Conditional expression functions",
     "Conversion functions",
-    "Data generation functions",
     "Date & time functions",
-    "Encryption functions",
     "Geospatial functions",
     "Hash functions",
     "IPADDRESS functions",
@@ -64,26 +63,36 @@ CLOCK = {
     "SYSTIMESTAMP",
 }
 
-# Built-ins the reference does not file, kept or refused by name: system and
-# AI functions, internal ones, policy-body functions and object readers.
-REFUSED_PREFIXES = ("SYSTEM$", "AI_", "FL_")
-REFUSED_SUFFIXES = ("_INTERNAL",)
-REFUSED = {
-    "AGGREGATION_CONSTRAINT",
-    "CASE_FLATTENED",
-    "CURRENT_TEMPLATE_TEXT",
-    "GET_QUERY_STATS",
-    "JOIN_CONSTRAINT",
-    "NO_AGGREGATION_CONSTRAINT",
-    "NO_PRIVACY_POLICY",
-    "PRIVACY_BUDGET",
-    "PROJECTION_CONSTRAINT",
-    "PROMPT",
-    "SNOWPARK_CONV",
-    "SUMMARIZE_AGG",
-    "SUM_REAL",
-    "VALIDATE_STAGE_LOCATION_AGAINST_INTEGRATION",
+# Random sources the Volatile check gates (`sql_norm::VOLATILE_FUNCTIONS`):
+# a submit that does not tolerate nondeterminism builds.
+RANDOM_SOURCES = {
+    "NORMAL",
+    "RANDOM",
+    "RANDSTR",
+    "SEQ1",
+    "SEQ2",
+    "SEQ4",
+    "SEQ8",
+    "UNIFORM",
+    "UUID_STRING",
+    "ZIPF",
 }
+
+# Argument-only categories, refused by name: the week functions follow the
+# WEEK_START and WEEK_OF_YEAR_POLICY session parameters ("Calendar weeks and
+# weekdays"; the ISO ones disregard them). A week date part of DATE_TRUNC,
+# DATE_PART, LAST_DAY, DATEDIFF and EXTRACT is refused by the binder.
+REFUSED = {
+    "DAYOFWEEK",
+    "WEEK",
+    "WEEKOFYEAR",
+    "YEAROFWEEK",
+    # Calls a model, though the reference files it as a string function.
+    "PROMPT",
+}
+# Cortex AI functions call a model, whatever category the reference files
+# them under.
+REFUSED_PREFIXES = ("AI_",)
 
 # Built-ins SHOW FUNCTIONS omits, each called on Snowflake to confirm it.
 OMITTED = {"COLLATE", "COLLATION", "GROUPING"}
@@ -106,7 +115,10 @@ def builtins(connection):
     return {n for n in names if IDENTIFIER.fullmatch(n)} | OMITTED, results[2][0]["V"]
 
 
-def categories():
+def categories(names):
+    """Each built-in in `names` as Snowflake's reference files it: an entry
+    may list several names (`TO_CHAR , TO_VARCHAR`, `HOUR / MINUTE / SECOND`)
+    or a family (`YEAR* / DAY*`, `TO_TIMESTAMP_*`)."""
     page = urllib.request.urlopen(REFERENCE).read().decode("utf8")
     filed = {}
     for row in re.findall(r"<tr[^>]*>(.*?)</tr>", page, re.S):
@@ -120,22 +132,32 @@ def categories():
         # `AVG (system data metric function)`) is not the built-in.
         if re.search(r"\(SNOWFLAKE\.|data metric function\)", cells[0]):
             continue
-        entry = re.sub(r"\s*\(.*$", "", cells[0])
-        for name in re.split(r"\s*,\s*", entry):
+        entry = re.sub(r"\s*(\(.*|—.*)$", "", cells[0])
+        filed_under = {c.strip() for c in re.split(r"\s*,\s*", cells[2])}
+        for name in re.split(r"\s*[,/]\s*", entry):
             name = name.strip().upper()
             if IDENTIFIER.fullmatch(name):
-                filed.setdefault(name, set()).update(
-                    c.strip() for c in re.split(r"\s*,\s*", cells[2])
-                )
+                matched = [name]
+            elif re.fullmatch(r"[A-Z_][A-Z0-9_$]*\*.*", name):
+                prefix = name[: name.index("*")]
+                matched = [n for n in names if n.startswith(prefix)]
+            else:
+                continue
+            for n in matched:
+                filed.setdefault(n, set()).update(filed_under)
     return filed
 
 
 def accepted(name, filed):
-    if name in REFUSED or name.startswith(REFUSED_PREFIXES) or name.endswith(REFUSED_SUFFIXES):
-        return False
-    if name in CLOCK:
+    """Kept only on evidence: a clock or Volatile-gated random source, or a
+    name the reference files under argument-only categories alone. An
+    unfiled name is refused."""
+    if name in CLOCK or name in RANDOM_SOURCES:
         return True
-    return filed.get(name, set()) <= ARGUMENT_ONLY
+    if name in REFUSED or name.startswith(REFUSED_PREFIXES):
+        return False
+    categories = filed.get(name)
+    return bool(categories) and categories <= ARGUMENT_ONLY
 
 
 def main():
@@ -143,7 +165,7 @@ def main():
     parser.add_argument("--connection", default="dev")
     args = parser.parse_args()
     names, version = builtins(args.connection)
-    filed = categories()
+    filed = categories(names)
     kept = sorted(n for n in names if accepted(n, filed))
     header = f"""\
 # Snowflake built-in functions whose unqualified call reads only its
@@ -151,7 +173,8 @@ def main():
 # scripts/snowflake-builtin-functions.py: each built-in SHOW FUNCTIONS
 # reports (plus {", ".join(sorted(OMITTED))}, which it omits), kept when
 # Snowflake's function reference files it only under argument-only
-# categories (or it is a clock function) and refused by name otherwise.
+# categories, or it is a clock function or a Volatile-gated random source.
+# An unfiled built-in, a week function and any other is refused.
 # Snowflake refuses a user function named as a built-in, and a built-in
 # wins over a same-named function in the search path, so an unqualified
 # call of a listed name is that built-in. A name missing here counts as a

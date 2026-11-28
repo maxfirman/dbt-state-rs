@@ -477,7 +477,10 @@ physical inputs the submit reads (`submit_decision::copy_search`):
   the same reported inputs. A function call is bound only as a Snowflake
   built-in that reads just its arguments (#272): no request carries what
   a user function executes or the relations its body reads, so any other
-  call, however qualified, leaves no binding. No request carries a function's definition, so the
+  call, however qualified, leaves no binding. Neither does a built-in that
+  reads an object, the account, the session or a model, draws a random
+  value the Volatile check does not gate, or is unclassified, nor a week
+  date part, which `WEEK_START` and `WEEK_OF_YEAR_POLICY` decide. No request carries a function's definition, so the
   binding cannot tell a function replaced since the build, nor recognize
   equal definitions behind two targets' own functions; both stay open.
 - *Every read is evidenced on both sides.* Each base relation the submit's
