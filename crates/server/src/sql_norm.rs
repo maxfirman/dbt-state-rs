@@ -315,7 +315,9 @@ pub fn sql_contains_volatile_function(sql: &str) -> bool {
         found: bool,
     }
     fn is_volatile_name(id: &Ident) -> bool {
-        id.quote_style.is_none()
+        // A quoted name is its exact identifier: the built-in's only when
+        // spelled in upper case, as Snowflake folds an unquoted one (#272).
+        (id.quote_style.is_none() || id.value == id.value.to_ascii_uppercase())
             && VOLATILE_FUNCTIONS.contains(&id.value.to_ascii_lowercase().as_str())
     }
     fn is_parenless_context_name(id: &Ident) -> bool {
@@ -1467,6 +1469,12 @@ mod tests {
         // A QUOTED identifier named like a builtin is a user object.
         assert!(!sql_contains_volatile_function(
             "select \"CURRENT_TIMESTAMP\" from t"
+        ));
+        // ...but a quoted call spelled as the built-in's identifier is that
+        // built-in (Snowflake refuses a user function of its name, #272).
+        assert!(sql_contains_volatile_function("select \"RANDOM\"() from t"));
+        assert!(!sql_contains_volatile_function(
+            "select \"random\"() from t"
         ));
         assert!(!sql_contains_volatile_function(
             "select t.amount from t where t.id = 1"

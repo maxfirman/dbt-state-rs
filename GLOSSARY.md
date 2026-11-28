@@ -130,9 +130,9 @@ _Avoid_: Alias, equivalent relation
 **Physical binding**:
 Which physical relation each relation reference of a workload reads, each
 resolved in the context of the SQL that names it and a view through its
-definition, and which function each function call names (a built-in, or a
-user function named in full; #272). Two workloads with the same Logical
-copy identity can bind their references differently.
+definition. A workload calling a function other than a Snowflake built-in
+that reads only its arguments has none (#272). Two workloads with the same
+Logical copy identity can bind their references differently.
 _Avoid_: Input set, reported tables
 
 **Decision reason**:
