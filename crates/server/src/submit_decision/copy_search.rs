@@ -62,7 +62,8 @@ pub(super) fn offer(
     candidate: ExecutionRow,
     held: &ExecutionRow,
 ) -> Offer {
-    let Some(aligned) = reads_as_recorded(req, evidence, reads, held) else {
+    let Some(aligned) = reads_as_recorded(req, evidence, reads, held, Bindings::OfCopiedKinds)
+    else {
         return Offer::Next;
     };
     let upstreams: Vec<InputTable> = aligned.iter().map(|a| a.as_recorded.clone()).collect();
@@ -141,12 +142,14 @@ impl AlignedRead {
 ///   ([`binds_as_held`]): the submit, each Stand-in read as its source, has
 ///   `held`'s physical binding identity; every base relation it reads is
 ///   reported, none is its own Target relation, and `held` recorded each.
-///   DuckDB's checked copy graph already binds each physical input exactly.
+///   `bindings` says for which submits ([`Bindings`]). DuckDB's checked
+///   copy graph already binds each physical input exactly.
 pub(super) fn reads_as_recorded(
     req: &qc::SubmitEnrichedSqlRequest,
     evidence: &ExecutionEvidence,
     reads: &[InputRead],
     held: &ExecutionRow,
+    bindings: Bindings,
 ) -> Option<Vec<AlignedRead>> {
     use crate::copy_lifecycle::canonical_reads;
     let held_target = canonical_identifiers(&held.target_table);
@@ -195,12 +198,28 @@ pub(super) fn reads_as_recorded(
         .collect();
     let as_recorded: Vec<InputTable> = aligned.iter().map(|a| a.as_recorded.clone()).collect();
     let same_reads = canonical_reads(&as_recorded, &evidence.target_table, None) == recorded;
-    (same_reads && binds_as_held(req, evidence, &aligned, held, &recorded)).then_some(aligned)
+    (same_reads && binds_as_held(req, evidence, &aligned, held, &recorded, bindings))
+        .then_some(aligned)
+}
+
+/// Which submits [`reads_as_recorded`] proves bind each reference as the
+/// held build's did (Snowflake).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Bindings {
+    /// A Result copy on submit: the kinds the Warehouse rules copy. A kind
+    /// they do not copy only reports its equivalent in its codes, so its
+    /// binding proves nothing it needs.
+    OfCopiedKinds,
+    /// A copy already made, reused for the submit: every kind. A
+    /// client-requested copy holds a MERGE incremental or a snapshot as
+    /// well (#271): one reading two inputs whose dev copies traded places
+    /// reads the same relation set, but another relation per reference.
+    OfEveryKind,
 }
 
 /// Whether the submit binds each relation reference as `held` did
-/// (Snowflake; always on other Warehouses, and for a kind the Warehouse
-/// rules do not copy, which only reports its equivalent in its codes):
+/// (Snowflake; always on other Warehouses, and with
+/// [`Bindings::OfCopiedKinds`] for a kind the Warehouse rules do not copy):
 /// with each copy in `aligned` read as its Stand-in's source, its physical
 /// binding identity ([`crate::analyzed_workload::physical_binding`]) is
 /// `held`'s, so two inputs swapped between references, or an unqualified
@@ -219,11 +238,13 @@ fn binds_as_held(
     aligned: &[AlignedRead],
     held: &ExecutionRow,
     recorded: &[Vec<String>],
+    bindings: Bindings,
 ) -> bool {
     use crate::analyzed_workload::physical_binding::physical_binding;
     let warehouse = Warehouse::from_dialect(&req.dialect);
     if warehouse != Warehouse::Snowflake
-        || !warehouse.submit_copy_admits(req.execution_type, &req.semantic_extras)
+        || bindings == Bindings::OfCopiedKinds
+            && !warehouse.submit_copy_admits(req.execution_type, &req.semantic_extras)
     {
         return true;
     }
@@ -691,7 +712,14 @@ mod tests {
             panic!("copied within tolerance");
         };
         assert_eq!(inputs, vec![read(RAW, 100)]);
-        let aligned = reads_as_recorded(&dev.req, &dev.evidence, &dev.reads(None), &prod).unwrap();
+        let aligned = reads_as_recorded(
+            &dev.req,
+            &dev.evidence,
+            &dev.reads(None),
+            &prod,
+            Bindings::OfCopiedKinds,
+        )
+        .unwrap();
         let recorded = |inputs| ExecutionRow {
             target_table: DEV.into(),
             input_tables: inputs,

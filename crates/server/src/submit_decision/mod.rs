@@ -1284,7 +1284,14 @@ async fn revalidate_copy_candidate(
         .held_build(org_id, candidate.clone())
         .await?
         .is_some_and(|held| {
-            copy_search::reads_as_recorded(req, evidence, &reads, &held).is_some_and(|aligned| {
+            copy_search::reads_as_recorded(
+                req,
+                evidence,
+                &reads,
+                &held,
+                copy_search::Bindings::OfEveryKind,
+            )
+            .is_some_and(|aligned| {
                 copy_search::records_held_inputs(evidence, candidate, &held, &aligned)
             })
         });
@@ -1333,8 +1340,14 @@ async fn judge_registered_copy(
     let held = store.held_build(org_id, copy.clone()).await?;
     let reads = crate::stand_in::input_reads(store, evidence).await?;
     let proven = held.as_ref().and_then(|held| {
-        copy_search::reads_as_recorded(req, evidence, &reads, held)
-            .map(|aligned| copy_search::held_inputs(evidence, held, &aligned))
+        copy_search::reads_as_recorded(
+            req,
+            evidence,
+            &reads,
+            held,
+            copy_search::Bindings::OfEveryKind,
+        )
+        .map(|aligned| copy_search::held_inputs(evidence, held, &aligned))
     });
     let refused = proven.is_none();
     let inputs = proven.unwrap_or_else(|| {

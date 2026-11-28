@@ -190,9 +190,13 @@ Do not weaken these without new evidence.
   (`submit_decision::judge_registered_copy`,
   [ADR 0007](adr/0007-lag-tolerance-and-upstream-producers.md#client-requested-copies)).
   Registration records the source build when the request's source epoch is
-  no later than its confirmation, as the client's metadata epoch is. A copy
-  without a recorded build (registered before migration 0029) rebuilds once
-  over upstreams. Regressions: `register_clone_inputs.rs`.
+  no later than its confirmation, as the client's metadata epoch is, and no
+  write to the source is pending; Confirm clears it when one is pending or
+  was submitted since. On Snowflake each reference must bind as that
+  build's, for every kind (two dev copies that traded places rebuild). A
+  copy without a recorded build (registered before migration 0029, or over
+  an overlapping write) rebuilds once over upstreams. Regressions:
+  `register_clone_inputs.rs`.
   **Open:** whether hosted reuses a copy whose source's upstream changed
   between the source build and the copy (this server rebuilds it: the
   copy's rows predate the change; `register_clone_inputs.rs::a_copy_is_judged_against_the_inputs_of_the_build_it_holds`,

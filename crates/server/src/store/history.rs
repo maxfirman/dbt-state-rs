@@ -651,11 +651,46 @@ impl Store {
             .fetch_optional(&self.pool)
             .await?;
         // Corrupt recorded evidence on the source row fails the lookup.
-        Ok(row
+        let Some(build) = row
             .filter(|row| row.last_modified_epoch.is_some() && !row.target_table.is_empty())
             .map(|r| r.into_checked(true))
             .transpose()?
-            .map(CopySourceBuild::of))
+            .map(CopySourceBuild::of)
+        else {
+            return Ok(None);
+        };
+        let pending_write = self
+            .has_pending_write(org_id, source_table, table_namespace, dialect)
+            .await?;
+        Ok(Some(CopySourceBuild {
+            pending_write,
+            ..build
+        }))
+    }
+
+    /// Whether a write to `target` in its physical scope is pending: one
+    /// submitted and not yet confirmed. Until it confirms, which build the
+    /// relation holds is ambiguous: it may have written before the current
+    /// build confirmed (#271).
+    async fn has_pending_write(
+        &self,
+        org_id: &str,
+        target: &str,
+        table_namespace: Option<&str>,
+        dialect: &str,
+    ) -> sqlx::Result<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM executions WHERE org_id = $1 AND status = 'pending' \
+             AND warehouse_family = $2 \
+             AND NULLIF(table_namespace, '') IS NOT DISTINCT FROM $3 \
+             AND physical_target_key = $4)",
+        )
+        .bind(org_id)
+        .bind(warehouse_family(dialect))
+        .bind(crate::execution::non_blank_namespace(table_namespace))
+        .bind(Warehouse::physical_scope_key(dialect, target))
+        .fetch_one(&self.pool)
+        .await
     }
 }
 
@@ -687,6 +722,10 @@ pub struct CopySourceBuild {
     /// the copy, while unchanged, as this build (#200).
     pub execution_id: i64,
     pub last_modified_epoch: Option<i64>,
+    /// A write to the source relation was pending when it was read: the
+    /// relation may hold that write's rows, so the copy records no build it
+    /// holds (#271).
+    pub pending_write: bool,
 }
 
 impl CopySourceBuild {
@@ -708,6 +747,7 @@ impl CopySourceBuild {
             input_names,
             execution_id: source.id,
             last_modified_epoch: source.last_modified_epoch,
+            pending_write: false,
         }
     }
 }

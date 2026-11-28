@@ -1979,6 +1979,7 @@ mod tests {
                 input_names: Vec::new(),
                 execution_id: 1,
                 last_modified_epoch: None,
+                pending_write: false,
             })),
         )
         .expect("registered copy");

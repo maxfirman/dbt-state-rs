@@ -1453,6 +1453,7 @@ mod tests {
             input_names: vec!["\"DB\".\"PROD\".\"UP\"".into()],
             execution_id: 1,
             last_modified_epoch: None,
+            pending_write: false,
         };
         let row = ExecutionEvidence::copy_registration(
             "org",
@@ -1508,6 +1509,7 @@ mod tests {
             input_names: Vec::new(),
             execution_id: 7,
             last_modified_epoch: Some(1_795_864_672_607),
+            pending_write: false,
         };
         let copied_from = |epoch: Option<i64>| {
             let req = qc::CloneRequest {
@@ -1529,6 +1531,20 @@ mod tests {
         );
         assert_eq!(copied_from(None), Some(7));
         assert_eq!(copied_from(Some(1_795_864_672_608)), None, "modified since");
+        let pending = CopySourceBuild {
+            pending_write: true,
+            ..source.clone()
+        };
+        let req = qc::CloneRequest {
+            clone_source_last_modified_epoch: Some(1_795_864_672_228),
+            ..clone_request()
+        };
+        assert_eq!(
+            ExecutionEvidence::copy_registration("org", &req, None, Some(&pending), None)
+                .clone_source_execution_id,
+            None,
+            "a pending write may have written the epoch the request reports"
+        );
         let unknown = CopySourceBuild {
             last_modified_epoch: None,
             ..source.clone()

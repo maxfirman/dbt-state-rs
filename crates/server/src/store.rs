@@ -753,7 +753,27 @@ impl Store {
                     ELSE input_tables END,
                 fallback_input_tables = NULL,
                 clone_source_inputs = CASE WHEN $7 THEN NULL ELSE clone_source_inputs END,
-                clone_source_execution_id = CASE WHEN $7 THEN NULL ELSE clone_source_execution_id END,
+                clone_source_execution_id = CASE
+                    WHEN $7 THEN NULL
+                    -- A client-requested copy holds the build it recorded
+                    -- only while no other write to that build's Target
+                    -- relation could have come between: none pending, none
+                    -- submitted since (#271). Otherwise which rows it holds
+                    -- is unknown.
+                    WHEN node_sql_hash IS NULL AND clone_source_execution_id IS NOT NULL
+                        AND EXISTS (
+                            SELECT 1 FROM executions held
+                            JOIN executions other
+                              ON other.org_id = held.org_id
+                             AND other.warehouse_family = held.warehouse_family
+                             AND NULLIF(other.table_namespace, '') IS NOT DISTINCT FROM NULLIF(held.table_namespace, '')
+                             AND other.physical_target_key = held.physical_target_key
+                             AND other.id <> held.id
+                             AND (other.status = 'pending' OR other.id > held.id)
+                            WHERE held.org_id = executions.org_id
+                              AND held.id = executions.clone_source_execution_id
+                        ) THEN NULL
+                    ELSE clone_source_execution_id END,
                 -- A registered Databricks copy must still refer to the same
                 -- current physical source at publication. A raced source write
                 -- invalidates adoption evidence, without inventing a hosted

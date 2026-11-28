@@ -151,13 +151,18 @@ first post-copy submit / after the rerun / Reference.
 
 1. Registration records the build the copy holds
    (`clone_source_execution_id`) when the request's source epoch is no
-   later than that build's confirmation (or absent). Before, only an equal
-   epoch did, so none of these copies recorded it. A DuckDB incremental
+   later than that build's confirmation (or absent), unless a write to the
+   source is pending; Confirm clears it when a write to the source is
+   pending or was submitted since (review of PR #279: an earlier build can
+   confirm after a later one overwrote the relation). Before, only an equal
+   epoch recorded it, so none of these copies did. A DuckDB incremental
    copy records the build at the exact epoch it already required.
 2. As the Reuse candidate, the copy is judged as that build
    (`submit_decision::judge_registered_copy`): reused only when the build
    read the submit's inputs, each by name or as a Stand-in at the exact
-   recorded epoch (`copy_search::reads_as_recorded`), over the epochs it
+   recorded epoch, every reference bound as that build's for every kind
+   (`copy_search::reads_as_recorded`; review of PR #279: dev copies that
+   traded places), over the epochs it
    recorded (`copy_search::held_inputs`). Otherwise, or without a recorded
    build, it is refused at Reuse qualification (6 / 6).
 3. Explain reads the inputs the copy was judged with
@@ -167,7 +172,8 @@ first post-copy submit / after the rerun / Reference.
 Regressions: the hosted capture replays in `conformance.rs` (with no new
 gap); `register_clone_inputs.rs` covers case I (both kinds, the exact tree
 and the rerun SKIP), case S, an upstream changed between the source build
-and the copy, and a copy without source ancestry.
+and the copy, a copy without source ancestry, inputs that traded places
+(with the same-name control) and a source write overlapping the copy.
 
 ## Reproduce
 

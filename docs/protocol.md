@@ -1346,10 +1346,22 @@ Lifecycle:
   source build's runtime, as hosted does (VERIFIED LIVE 2026-11-11,
   `explain_post_copy_identity.jsonl`, `explain_snapshot_register_clone.jsonl`,
   `explain_incremental_copy_history.jsonl`, #93).
-- A copy records no inputs. Its freshness is anchored on the copy's own build
-  epoch: an upstream newer than the copy drifts, one older than the copy but
-  newer than the source's build does not (`clone_chain_source_age.jsonl`,
-  `clone_chain_upstream_drift.jsonl`).
+- A copy records no inputs. It holds the rows of the build it was copied
+  from, recorded at registration when no overlapping write makes that
+  ambiguous, and is reused only when that build read the submit's inputs,
+  each by name or as its Stand-in, every reference bound as that build's
+  (on Snowflake). Its freshness is judged against the epochs that build
+  recorded: an upstream newer than that build drifts, also one that changed
+  before the copy was made (#271,
+  [ADR 0007](adr/0007-lag-tolerance-and-upstream-producers.md#client-requested-copies)).
+  A copy without a recorded build rebuilds over upstreams. Hosted rebuilt
+  a copy over a dev upstream built independently
+  (`explain_register_clone_input_origin.jsonl`) and once the upstream
+  advanced past the copy (`clone_chain_upstream_drift.jsonl`). It reused one
+  over an upstream older than the copy but newer than its source build, in
+  a capture whose post-copy submit also differed in schema and an added
+  predicate (`clone_chain_source_age.jsonl` entry 4; this server rebuilds,
+  pinned by `clone_chain_provenance.rs::registerclone_source_age_chain_exact_replay`).
 - A later submit that cannot adopt the copy (its logic differs from the
   inherited one even read in the source's schema, or none was inherited)
   rebuilds with the same wire answer as an identity mismatch (6 / 6) and the

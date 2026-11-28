@@ -618,16 +618,37 @@ from. As the Reuse candidate it is judged as that build
   hundred milliseconds before the confirmation; before #271 only an equal
   epoch recorded the build, so a copy requested with the metadata epoch
   recorded none (in both captures above).
+- *A write that may have come between leaves the build unknown.* An epoch
+  no later than the current build's confirmation does not show which build
+  wrote it when another write overlapped: a build submitted earlier can
+  confirm after a later one overwrote the relation, whose epoch then
+  precedes the confirmation. So the copy records no build while a write to
+  the source is pending at registration (`CopySourceBuild::pending_write`),
+  and its Confirm clears the recorded build when a write to that build's
+  Target relation is pending or was submitted after it (`Store::confirm`).
+  This is the barrier Databricks direct registrations already use: a
+  submission cannot show which pending write completes last, so a source
+  with an abandoned pending write gives its copies no known build.
 - *It is reused only over the inputs that build read*, each by name or as
-  its Stand-in at the exact recorded epoch (`copy_search::reads_as_recorded`),
-  and judged over the epochs that build recorded (`copy_search::held_inputs`).
-  An upstream changed after the build, even before the copy, is drift: the
+  its Stand-in at the exact recorded epoch, with each reference binding as
+  that build's did, for every kind (`copy_search::reads_as_recorded`,
+  `Bindings::OfEveryKind`: two dev copies that traded places have the same
+  Stand-ins, but each reference reads the other prod build), and judged
+  over the epochs that build recorded (`copy_search::held_inputs`). An
+  upstream changed after the build, even before the copy, is drift: the
   copy's age proves nothing about its rows.
 - *Otherwise it is refused at Reuse qualification* and kept as the
   rebuild's Explain anchor, with the inputs its build recorded, as named
-  there: a build that read other inputs, or a copy without a recorded build
-  (registered before migration 0029, or a broken chain). A rebuild answers
-  6 / 6 and the generic rebuild description, as hosted.
+  there: a build that read other inputs or bound them otherwise, or a copy
+  without a recorded build (registered before migration 0029, a broken
+  chain, an overlapping write). The rebuild has the generic rebuild
+  description. Its codes are 6 / 6, as hosted, unless the Result copy
+  search finds an equivalent under another name that read the submit's
+  inputs: a kind the Warehouse does not copy on submit then reports it
+  (1 / 6 for a MERGE, as for any rebuild with such an equivalent,
+  `explain_incremental_copy_over.jsonl`). That is the case of a copy
+  without a recorded build over prod's own upstream, whose prod source is
+  that equivalent (uncaptured).
 - *Explain reads the judged inputs back* (`node_decisions.anchor_input_tables`,
   migration 0038), since the copy chain and the Stand-ins are not on the
   decision row. A decision recorded before keeps the copy-time substitution

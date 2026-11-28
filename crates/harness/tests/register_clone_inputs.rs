@@ -95,24 +95,39 @@ async fn copy_prod_downstream(sc: &Scenario, kind: ExecutionType, name: &str, up
         transient_at(PROD_DN_EPOCH).runtime(1_500),
     )
     .await;
-    let copy = sc
-        .register_clone(
-            demo::copy(&relation(PROD_SCHEMA, name), &relation(DEV_SCHEMA, name))
-                .execution_type(kind)
-                // The client reports the source's warehouse metadata epoch,
-                // slightly before the build's confirmation (379 ms in the
-                // capture).
-                .source_epoch(PROD_DN_EPOCH - 379)
-                .label(
-                    "dbt_node_unique_id",
-                    &format!("model.jaffle_shop.{}", name.to_lowercase()),
-                ),
+    let copy = register(sc, kind, name, name, PROD_DN_EPOCH).await;
+    assert!(sc.confirm(&copy, transient_at(COPY_EPOCH)).await);
+}
+
+/// A granted RegisterClone of prod's `source` into dev's `target`, of a
+/// source built at `built`; its request id.
+async fn register(
+    sc: &Scenario,
+    kind: ExecutionType,
+    source: &str,
+    target: &str,
+    built: i64,
+) -> String {
+    sc.register_clone(
+        demo::copy(
+            &relation(PROD_SCHEMA, source),
+            &relation(DEV_SCHEMA, target),
         )
-        .await
-        .expect("RegisterClone")
-        .ready_to_clone
-        .expect("the pre-step copy is granted");
-    assert!(sc.confirm(&copy.request_id, transient_at(COPY_EPOCH)).await);
+        .execution_type(kind)
+        // The client reports the source's warehouse metadata epoch,
+        // slightly before the build's confirmation (379 ms in the
+        // capture).
+        .source_epoch(built - 379)
+        .label(
+            "dbt_node_unique_id",
+            &format!("model.jaffle_shop.{}", target.to_lowercase()),
+        ),
+    )
+    .await
+    .expect("RegisterClone")
+    .ready_to_clone
+    .expect("the copy is granted")
+    .request_id
 }
 
 fn render(lines: &[qc::ExplainLine], depth: usize, out: &mut Vec<String>) {
@@ -310,4 +325,149 @@ async fn a_copy_without_source_ancestry_is_not_reused_over_upstreams() {
         (ed.skip_rejection_reason, ed.clone_rejection_reason),
         (Some(1), Some(6))
     );
+}
+
+/// The downstream `name` of `schema`, of `kind`, selecting `A.v` from `A`
+/// cross joined with `B`, both of `schema`, read at `epoch`.
+fn two_input_downstream(
+    kind: ExecutionType,
+    schema: &str,
+    name: &str,
+    epoch: i64,
+    own: Option<i64>,
+) -> Submit {
+    let model = demo::model(
+        &relation(schema, name),
+        schema,
+        &format!("model.jaffle_shop.{}", name.to_lowercase()),
+    )
+    .execution_type(kind)
+    .sql(&format!(
+        "select a.id, a.v from CDO_DEMO_DB.{schema}.a a cross join CDO_DEMO_DB.{schema}.b b"
+    ))
+    .namespace(NS)
+    .own_epoch(own)
+    .upstream(&relation(schema, "A"), epoch)
+    .upstream(&relation(schema, "B"), epoch);
+    if kind == ExecutionType::Snapshot {
+        model
+    } else {
+        model.tolerance_seconds(0)
+    }
+}
+
+/// Dev's `A` and `B` are copies of prod's, but traded places: dev's `A`
+/// holds prod's `B` and the other way round. The post-copy submit reads the
+/// same two prod builds through its Stand-ins, but `A.v` now reads prod's
+/// `B`, so a copy of prod's downstream holds other rows than the submit
+/// computes: it rebuilds. With each copy under its own name, the copy is
+/// reused (the positive control).
+#[tokio::test]
+async fn a_copy_over_inputs_that_traded_places_rebuilds() {
+    for (swapped, kind) in [
+        (true, ExecutionType::Merge),
+        (true, ExecutionType::Snapshot),
+        (false, ExecutionType::Merge),
+        (false, ExecutionType::Snapshot),
+    ] {
+        let server = start_server().await;
+        let sc = Scenario::connect(&server).await.at(NOW);
+        sc.build(upstream(PROD_SCHEMA, "A"), PROD_UP_EPOCH).await;
+        sc.build(upstream(PROD_SCHEMA, "B"), PROD_UP_EPOCH).await;
+        let (into_a, into_b) = if swapped { ("B", "A") } else { ("A", "B") };
+        for (source, target) in [(into_a, "A"), (into_b, "B")] {
+            let copy = register(&sc, ExecutionType::Full, source, target, PROD_UP_EPOCH).await;
+            assert!(sc.confirm(&copy, transient_at(DEV_UP_EPOCH)).await);
+        }
+        sc.build_with(
+            two_input_downstream(kind, PROD_SCHEMA, "D", PROD_UP_EPOCH, None),
+            transient_at(PROD_DN_EPOCH),
+        )
+        .await;
+        let copy = register(&sc, kind, "D", "D", PROD_DN_EPOCH).await;
+        assert!(sc.confirm(&copy, transient_at(COPY_EPOCH)).await);
+
+        let post_copy = two_input_downstream(kind, DEV_SCHEMA, "D", DEV_UP_EPOCH, Some(COPY_EPOCH));
+        let verdict = sc.verdict(post_copy).await;
+        let expected = if swapped {
+            "ready_to_execute"
+        } else {
+            "skip_execution"
+        };
+        assert_eq!(verdict, expected, "{kind:?}, inputs swapped: {swapped}");
+    }
+}
+
+/// Build B overwrites prod's relation while build A, submitted earlier,
+/// confirms first. The client reads B's warehouse epoch, earlier than A's
+/// confirmation, so the copy holds B's rows: with B's write pending, the
+/// copy has no known build and the post-copy submit of A's SQL rebuilds,
+/// also once B has confirmed. So does a copy whose source B overwrote
+/// between the grant and its confirmation.
+#[tokio::test]
+async fn a_copy_of_a_source_with_an_overlapping_write_has_no_known_build() {
+    for overlap_at_grant in [true, false] {
+        let server = start_server().await;
+        let sc = Scenario::connect(&server).await.at(NOW);
+        let prod_up = relation(PROD_SCHEMA, "UP");
+        sc.build(upstream(PROD_SCHEMA, "UP"), PROD_UP_EPOCH).await;
+        let build = |marker: &str| {
+            downstream(
+                ExecutionType::Merge,
+                PROD_SCHEMA,
+                "SM",
+                &prod_up,
+                PROD_UP_EPOCH,
+                None,
+            )
+            .sql(&format!(
+                "select id, v, '{marker}' as m from CDO_DEMO_DB.prod_state_demo.up"
+            ))
+        };
+        let a = sc.execute_id(build("a")).await;
+        let mut b = if overlap_at_grant {
+            Some(sc.execute_id(build("b")).await)
+        } else {
+            None
+        };
+        assert!(sc.confirm(&a, transient_at(PROD_DN_EPOCH)).await);
+        // B's write lands before A's confirmation.
+        let b_epoch = PROD_DN_EPOCH - 100;
+        let copy = sc
+            .register_clone(
+                demo::copy(&prod_relation("SM"), &relation(DEV_SCHEMA, "SM"))
+                    .execution_type(ExecutionType::Merge)
+                    .source_epoch(b_epoch)
+                    .label("dbt_node_unique_id", "model.jaffle_shop.sm"),
+            )
+            .await
+            .expect("RegisterClone")
+            .ready_to_clone
+            .expect("the copy is granted")
+            .request_id;
+        if b.is_none() {
+            b = Some(sc.execute_id(build("b")).await);
+        }
+        assert!(sc.confirm(&copy, transient_at(COPY_EPOCH)).await);
+        assert!(sc.confirm(&b.unwrap(), transient_at(b_epoch)).await);
+
+        let dev_a = downstream(
+            ExecutionType::Merge,
+            DEV_SCHEMA,
+            "SM",
+            &prod_up,
+            PROD_UP_EPOCH,
+            Some(COPY_EPOCH),
+        )
+        .sql("select id, v, 'a' as m from CDO_DEMO_DB.prod_state_demo.up");
+        assert_eq!(
+            sc.verdict(dev_a).await,
+            "ready_to_execute",
+            "B pending at the grant: {overlap_at_grant}"
+        );
+    }
+}
+
+fn prod_relation(name: &str) -> String {
+    relation(PROD_SCHEMA, name)
 }
