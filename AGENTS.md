@@ -98,7 +98,11 @@ cargo clippy --workspace --all-targets --features fuzz -- -D warnings   # CI lin
      that build's Physical binding (each reference resolved to the relation
      it reads; a user function call, which no request describes, has
      none, #272); it is then judged like a Reuse candidate, and an existing
-     copy is revalidated the same way before reuse (#264, ADR 0007). DuckDB has
+     copy is revalidated the same way before reuse (#264, ADR 0007). A
+     client-requested copy (RegisterClone) is reused only over the inputs of
+     the build it holds, bound as that build's, at its recorded epochs,
+     never because of its copy time; an overlapping source write leaves
+     that build unknown (#271). DuckDB has
      its own checked copy subset ([docs/duckdb.md](docs/duckdb.md)). Other
      dialects keep exact SQL and do no automatic cross-target reuse. A namespace
      alone never justifies SKIP.
