@@ -185,19 +185,27 @@ Target relation history, current upstream producers and current copy sources.
 > epoch it reports, and each superseded write keeps its rank. A recorded
 > outcome has no grant, so its order epoch is its reported one: its late
 > arrival never places its write after one the server knows came later.
-> Writes that overlapped keep the order of their reported epochs. Own
+> Writes that overlapped keep the order of their reported epochs, also
+> when both were raised to the same order epoch, so confirmation delivery
+> never decides which is current. Own
 > Target relation history, upstream producers, copy sources and the
 > RegisterClone and Databricks direct-copy sources, at grant and at
 > confirmation, all read this one order (`store::history::PHYSICAL_ORDER`).
 >
-> Two consequences. An ordinary build whose write overlapped a copy into
-> its relation (neither finished before the other was granted) is current
-> by its epoch, but the relation may hold the copy's rows, so it is refused
-> at Reuse qualification (`Store::overlapping_copy`). And an upstream whose
-> current build was granted after the reuse candidate's build had read it
-> changed since, whatever epoch it reports: that is upstream drift
-> (`InputTable::written_seq` against `ExecutionRow::inputs_read_seq`, for a
-> copy the build it holds), still subject to Lag tolerance.
+> Two consequences. An ordinary build with a copy into its relation still
+> unconfirmed, or whose write overlapped a confirmed one (neither finished
+> before the other was granted), is current by its epoch, but the relation
+> may hold the copy's rows, so it is refused at Reuse qualification
+> (`Store::overlapping_copy`), on every Warehouse. A data test has no
+> Target relation and is not checked. And each input is recorded with the
+> build whose rows it held when the submit read it (`InputTable::build`:
+> the relation's current ordinary build, or for a copy the build it holds),
+> whenever the submit confirms. An input that holds another build now
+> changed since, whatever logic and epoch it reports: that is upstream
+> drift, still subject to Lag tolerance. A Stand-in stands for a recorded
+> read only as the build that read recorded, and a Databricks submit copy
+> source only over the builds its inputs held. An input recorded without
+> a build (before this amendment) is judged by its epoch.
 Logical UID histories and immutable copy ancestry at a child's submit time
 retain their separate ordering semantics.
 

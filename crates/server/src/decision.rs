@@ -1139,17 +1139,14 @@ pub(crate) fn upstream_freshness<'a>(
             (Some(cur), Some(rec), false) if current.read_copy.is_some() && cur < rec => {
                 (true, true)
             }
-            // The server knows the input's current build was granted after
-            // the build read it (#271): its rows changed, whatever epoch it
-            // reports.
+            // The input holds another build than the one the build read
+            // (#271): its rows changed, whatever epoch it reports.
             (Some(_), Some(_), false)
-                if matches!(
-                    first_recorded.map(|t| &t.producer),
-                    Some(Producer::Build(_))
-                ) && current
-                    .written_seq
-                    .zip(prev.inputs_read_seq)
-                    .is_some_and(|(w, r)| w > r) =>
+                if first_recorded.is_some_and(|recorded| {
+                    matches!(recorded.producer, Producer::Build(_))
+                        && recorded.build.is_some()
+                        && current.build != recorded.build
+                }) =>
             {
                 (true, false)
             }
@@ -2182,6 +2179,27 @@ mod tests {
         assert!(b.drifted, "b (epoch 999 > own build 100) is OUTDATED");
         assert_eq!(a.current_epoch, Some(100));
         assert_eq!(b.current_epoch, Some(999));
+    }
+
+    /// An input holding another build than the one the recorded run read
+    /// drifted, at the same epoch and logic, and so did one whose build is
+    /// unknown now (#271). The same build, or any build when the recorded
+    /// run did not name one, is judged by its epoch.
+    #[test]
+    fn another_build_of_an_input_at_the_same_epoch_is_drift() {
+        let read = |build| InputTable {
+            producer: Producer::Build("up".into()),
+            build,
+            ..tbl("a", 100)
+        };
+        let drifted = |recorded, current| {
+            let prev = confirmed("h", vec![read(recorded)], Some(100));
+            upstream_freshness(&ctx(&[read(current)]), &prev).drifted
+        };
+        assert_eq!(drifted(Some(1), Some(2)), 1);
+        assert_eq!(drifted(Some(1), None), 1);
+        assert_eq!(drifted(Some(1), Some(1)), 0);
+        assert_eq!(drifted(None, Some(2)), 0);
     }
 
     /// A changed genuine upstream name set short-circuits to

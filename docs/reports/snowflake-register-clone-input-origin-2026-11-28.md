@@ -167,7 +167,7 @@ first post-copy submit / after the rerun / Reference.
 2. As the Reuse candidate, the copy is judged as that build
    (`submit_decision::judge_registered_copy`): reused only when the build
    read the submit's inputs, each by name or as a Stand-in at the exact
-   recorded epoch, every reference bound as that build's for every kind
+   recorded epoch holding the build it read, every reference bound as that build's for every kind
    (`copy_search::reads_as_recorded`; review of PR #279: dev copies that
    traded places), over the epochs it
    recorded (`copy_search::held_inputs`). Otherwise, or without a recorded
@@ -197,9 +197,14 @@ build, a copy over an earlier-reported dev build (MERGE and snapshot), a
 replaced upstream producer, a copy registered after a later write with an
 earlier epoch, an unknown confirmation taking no write order, a dev build
 overlapping a copy (both confirmation orders), a late report against a
-known later write, a same-SQL upstream rebuild after the read, superseded
-builds keeping their order, and a Databricks source replaced at a lower
-epoch.
+known later write, a same-SQL upstream rebuild after the read (also when
+the downstream confirms after it, with its Explain tree), a copy of a
+rebuilt upstream read as a Stand-in, a copy replacing the upstream read, a
+copy into a dev build pending or confirmed, overlapping writes raised to
+one order epoch in both delivery orders, superseded builds keeping their
+order, and on Databricks a source replaced at a lower epoch, a same-epoch
+rebuild of the source's input before registration, and an ordinary build
+overlapping a copy.
 
 ## Reproduce
 

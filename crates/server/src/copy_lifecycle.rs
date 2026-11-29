@@ -152,17 +152,20 @@ pub(crate) fn source_admits(evidence: &ExecutionEvidence, source: &ExecutionRow)
         && matching_inputs(&current, &recorded)
 }
 
+/// What an input was read as: its epoch, producer and the build it held.
+type ReadAs<'a> = (i64, &'a Producer, Option<i64>);
+
 fn matching_inputs(current: &[&InputTable], recorded: &[InputTable]) -> bool {
     fn keyed<'a>(
         inputs: impl Iterator<Item = &'a InputTable>,
-    ) -> Option<std::collections::BTreeMap<String, (i64, &'a Producer)>> {
+    ) -> Option<std::collections::BTreeMap<String, ReadAs<'a>>> {
         let mut out = std::collections::BTreeMap::new();
         for t in inputs {
             let epoch = t.last_modified_epoch.filter(|e| *e > 0)?;
             if matches!(t.producer, Producer::Unrecorded) {
                 return None;
             }
-            let entry = (epoch, &t.producer);
+            let entry = (epoch, &t.producer, t.build);
             if out
                 .insert(physical(&t.name), entry)
                 .is_some_and(|old| old != entry)
@@ -392,7 +395,7 @@ pub(crate) fn adopt_current_inputs(anchor: &mut ExecutionRow, current: &[InputTa
                 },
                 producer: Producer::Unrecorded,
                 read_copy: None,
-                written_seq: None,
+                build: None,
             })
             .collect();
     }

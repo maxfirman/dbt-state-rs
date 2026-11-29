@@ -1017,3 +1017,125 @@ async fn invalid_direct_v2_origin_cannot_bypass_proof_through_strict_or_other_or
         target_sc.expect_execute(adopter.clone()).await;
     }
 }
+
+/// The source's input is built by a model of its own, which the source
+/// reads. That model is then rebuilt with the same SQL over newer data,
+/// reporting the same epoch, after the source finished and before the copy
+/// is registered. The copy holds rows computed from the first build: at
+/// zero Lag tolerance its adopter rebuilds (#271). Without the rebuild it
+/// adopts the copy (the control).
+#[tokio::test]
+async fn a_same_epoch_rebuild_of_the_sources_input_before_registration_rebuilds() {
+    for rebuilt in [false, true] {
+        let rows = entries();
+        let server = support::start_server().await;
+        let sc = Scenario::connect(&server)
+            .await
+            .org(support::captured_org(&rows[0]));
+        let adopter: qc::SubmitEnrichedSqlRequest =
+            serde_json::from_value(rows[4].request.clone()).unwrap();
+        let input = adopter
+            .tables
+            .iter()
+            .find(|t| Some(&t.name) != adopter.target_table.as_ref())
+            .unwrap()
+            .clone();
+        let build_input = |raw_epoch: i64, own: Option<i64>| {
+            let mut producer = adopter.clone();
+            producer.target_table = Some(input.name.clone());
+            producer.tables = vec![qc::TableModifiedInfo {
+                name: "`cdo_demo_db`.`ds_20261112e134ef_raw`.`raw_source`".into(),
+                last_modified_epoch: Some(raw_epoch),
+            }];
+            if let Some(own) = own {
+                producer.tables.push(qc::TableModifiedInfo {
+                    name: input.name.clone(),
+                    last_modified_epoch: Some(own),
+                });
+            }
+            producer.sql =
+                "select id from `cdo_demo_db`.`ds_20261112e134ef_raw`.`raw_source`".into();
+            producer.execution_type = 1;
+            producer.dbt_node_state.as_mut().unwrap().node_unique_id =
+                "model.other.raw_producer".into();
+            producer
+        };
+        let confirm_input = |id: String| {
+            let mut confirm: qc::ConfirmExecutionRequest =
+                serde_json::from_value(rows[1].request.clone()).unwrap();
+            confirm.request_id = id;
+            confirm.last_modified_epoch = input.last_modified_epoch;
+            confirm
+        };
+        let first = sc.execute_id(build_input(1, None)).await;
+        assert!(sc.try_confirm(confirm_input(first)).await.unwrap().success);
+        source(&sc, &rows).await;
+        if rebuilt {
+            let rebuild = sc
+                .execute_id(build_input(2, input.last_modified_epoch))
+                .await;
+            assert!(
+                sc.try_confirm(confirm_input(rebuild))
+                    .await
+                    .unwrap()
+                    .success
+            );
+        }
+        let req: qc::CloneRequest = serde_json::from_value(rows[2].request.clone()).unwrap();
+        let ready = sc
+            .register_clone(req)
+            .await
+            .unwrap()
+            .ready_to_clone
+            .unwrap();
+        let mut confirmation: qc::ConfirmExecutionRequest =
+            serde_json::from_value(rows[3].request.clone()).unwrap();
+        confirmation.request_id = ready.request_id;
+        assert!(sc.try_confirm(confirmation).await.unwrap().success);
+        if rebuilt {
+            sc.expect_execute(adopter).await;
+        } else {
+            sc.expect_skip(adopter).await;
+        }
+    }
+}
+
+/// Dev's ordinary build of the copy's destination is granted before the
+/// copy is registered and confirmed after the copy, at a later epoch. It
+/// is current by its epoch, but the relation may hold the copy's rows: the
+/// next submit rebuilds (#271).
+#[tokio::test]
+async fn an_overlapping_ordinary_build_does_not_hide_a_copy() {
+    let rows = entries();
+    let server = support::start_server().await;
+    let sc = Scenario::connect(&server)
+        .await
+        .org(support::captured_org(&rows[0]));
+    source(&sc, &rows).await;
+    let adopter: qc::SubmitEnrichedSqlRequest =
+        serde_json::from_value(rows[4].request.clone()).unwrap();
+    let ordinary = sc.execute_id(adopter.clone()).await;
+    let req: qc::CloneRequest = serde_json::from_value(rows[2].request.clone()).unwrap();
+    let ready = sc
+        .register_clone(req)
+        .await
+        .unwrap()
+        .ready_to_clone
+        .unwrap();
+    let mut confirmation: qc::ConfirmExecutionRequest =
+        serde_json::from_value(rows[3].request.clone()).unwrap();
+    confirmation.request_id = ready.request_id;
+    let copied_at = confirmation.last_modified_epoch.unwrap();
+    assert!(sc.try_confirm(confirmation.clone()).await.unwrap().success);
+    let mut built = confirmation;
+    built.request_id = ordinary;
+    built.last_modified_epoch = Some(copied_at + 100);
+    assert!(sc.try_confirm(built).await.unwrap().success);
+    let mut next = adopter;
+    next.tables
+        .iter_mut()
+        .find(|t| Some(&t.name) == next.target_table.as_ref())
+        .unwrap()
+        .last_modified_epoch = Some(copied_at + 100);
+    sc.expect_execute(next).await;
+}

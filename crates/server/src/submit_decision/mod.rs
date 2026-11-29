@@ -921,22 +921,36 @@ pub(crate) async fn resolve_producers(
     {
         let build = builds.get(&input.name);
         input.producer = Producer::of(build, input.last_modified_epoch);
-        // When its current build was granted, in the write order (#271): a
-        // build that read the input before then read other rows, whatever
-        // epoch the input now reports.
-        input.written_seq = build
-            .filter(|b| {
-                matches!(input.producer, Producer::Build(_))
-                    && b.inserted_pending == Some(true)
-                    && b.clone_source_table.is_none()
-            })
-            .and_then(|b| b.granted_seq);
+        input.build = match build {
+            Some(build) if matches!(input.producer, Producer::Build(_)) => {
+                held_by(store, &evidence.org_id, build).await?
+            }
+            _ => None,
+        };
     }
     evidence.inputs_without_state = names
         .into_iter()
         .filter(|name| !builds.contains_key(name))
         .collect();
     Ok(())
+}
+
+/// The recorded build whose rows `current`, a relation's current state,
+/// holds (#271): itself when it is a build, else, for a copy, the build it
+/// was copied from ([`Store::held_build`]), unless another write to the
+/// copy's relation may have come after it ([`copy_overwritten`]). `None`
+/// when that is unknown.
+async fn held_by(store: &Store, org_id: &str, current: &ExecutionRow) -> sqlx::Result<Option<i64>> {
+    if current.clone_source_table.is_none() {
+        return Ok(Some(current.id));
+    }
+    if copy_overwritten(store, org_id, current).await? {
+        return Ok(None);
+    }
+    Ok(store
+        .held_build(org_id, current.clone())
+        .await?
+        .map(|held| held.id))
 }
 
 /// Whether `req` sends a Target relation that its reported tables do not
@@ -1280,10 +1294,12 @@ async fn revalidate_copy_candidate(
         return Ok(None);
     };
     // An ordinary build whose write overlapped a copy into its Target
-    // relation (neither finished before the other was granted) is current
-    // by its epoch, but the relation may hold the copy's rows (#271).
+    // relation (neither finished before the other was granted), or with a
+    // copy into it still unconfirmed, is current by its epoch, but the
+    // relation may hold the copy's rows (#271). A data test has no Target
+    // relation.
     if candidate.clone_source_table.is_none()
-        && Warehouse::from_dialect(&req.dialect) != Warehouse::Databricks
+        && !candidate.target_table.is_empty()
         && store.overlapping_copy(org_id, candidate).await?
     {
         selection.refuse_unproven_copy();
@@ -1318,10 +1334,8 @@ async fn revalidate_copy_candidate(
             copy_search::records_held_inputs(evidence, candidate, held, &aligned)
         })
     });
-    match (proven, selection.candidate.as_mut()) {
-        // Judged as the build it holds, which read its inputs (#271).
-        (Some(held), Some(copy)) => copy.inputs_read_seq = held.inputs_read_seq,
-        _ => selection.refuse_unproven_copy(),
+    if proven.is_none() {
+        selection.refuse_unproven_copy();
     }
     Ok(None)
 }
@@ -1436,8 +1450,6 @@ async fn judge_registered_copy(
         .as_mut()
         .expect("a client-requested copy is the reuse candidate");
     copy.input_tables = inputs.clone();
-    // The build it holds read those inputs (#271).
-    copy.inputs_read_seq = held.as_ref().and_then(|held| held.inputs_read_seq);
     let judged = JudgedCopy {
         id: copy.id,
         inputs,

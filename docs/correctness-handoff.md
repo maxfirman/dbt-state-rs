@@ -202,11 +202,14 @@ Do not weaken these without new evidence.
   upstream producers, copy sources and RegisterClone sources follow it
   (ADR 0007 "Physical completion ordering", amended by #271), and so do
   the Databricks direct-copy grant and confirmation. Epochs order only
-  overlapping writes and recorded outcomes. An upstream rebuilt after a
-  build read it is drift whatever epoch it reports; an ordinary build that
-  overlapped a copy into its relation is not reused. Explain re-derives
-  freshness from epochs alone: such an order-only drift rebuild renders no
-  tree (open).
+  overlapping writes and recorded outcomes. Each input is recorded with
+  the build its relation held at the submit (a copy's: the build it holds),
+  and an input that holds another build since is drift whatever epoch it
+  reports, also through a Stand-in; Explain reads the same recorded builds,
+  so it renders the outdated upstream. An ordinary build with a copy into
+  its relation pending, or overlapping it, is not reused, on every
+  Warehouse. An abandoned copy that is never confirmed keeps that relation
+  rebuilding: no request id shows the copy will not write.
   DuckDB is exempt: its client validates the source in the copy's
   transaction. A copy whose own relation has another write pending or at
   its epoch or later is not reused, copied from, or read as its build, and

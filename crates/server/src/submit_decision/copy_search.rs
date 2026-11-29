@@ -69,7 +69,6 @@ pub(super) fn offer(
     let upstreams: Vec<InputTable> = aligned.iter().map(|a| a.as_recorded.clone()).collect();
     let judged = ExecutionRow {
         input_tables: held.input_tables.clone(),
-        inputs_read_seq: held.inputs_read_seq,
         ..candidate
     };
     match judge_equivalent(evidence, freshness, &upstreams, judged, &held.target_table) {
@@ -132,7 +131,8 @@ impl AlignedRead {
 ///   genuine input of the submit when the submit reads it, never filtered.
 /// - An input read through a copy this server recorded is given as its
 ///   Stand-in when `held` did not record the input but recorded the
-///   Stand-in's relation, once, at exactly the Stand-in's epoch: it then
+///   Stand-in's relation, once, at exactly the Stand-in's epoch and, when
+///   `held` recorded which build it read, as that build (#271): it then
 ///   holds the build `held` read. A copy of a relation the submit also reads
 ///   directly stands for itself.
 /// - `held` recorded each of its upstreams once: a relation recorded twice
@@ -154,22 +154,32 @@ pub(super) fn reads_as_recorded(
 ) -> Option<Vec<AlignedRead>> {
     use crate::copy_lifecycle::canonical_reads;
     let held_target = canonical_identifiers(&held.target_table);
-    let held_reads: Vec<(Vec<String>, Option<i64>)> = held
+    let held_reads: Vec<(Vec<String>, &InputTable)> = held
         .input_tables
         .iter()
-        .map(|t| (canonical_identifiers(&t.name), t.last_modified_epoch))
+        .map(|t| (canonical_identifiers(&t.name), t))
         .filter(|(name, _)| *name != held_target)
         .collect();
     let recorded = canonical_reads(&held.input_tables, &held.target_table, None);
     if recorded.len() != held_reads.len() {
         return None;
     }
-    let recorded_at = |input: &InputTable| {
+    let recorded_read = |input: &InputTable| {
         let name = canonical_identifiers(&input.name);
         held_reads
             .iter()
             .find(|(read, _)| *read == name)
-            .map(|(_, epoch)| *epoch)
+            .map(|(_, recorded)| *recorded)
+    };
+    // The Stand-in holds the build `held` read: at its recorded epoch, and
+    // that build itself when `held` recorded which build it read (#271).
+    let holds_recorded = |stand_in: &InputTable| {
+        recorded_read(stand_in).is_some_and(|recorded| {
+            recorded.last_modified_epoch == stand_in.last_modified_epoch
+                && recorded
+                    .build
+                    .is_none_or(|build| stand_in.build == Some(build))
+        })
     };
     let upstreams: Vec<&InputRead> = reads
         .iter()
@@ -187,8 +197,8 @@ pub(super) fn reads_as_recorded(
             read: read.input.clone(),
             as_recorded: match &read.stand_in {
                 Some(stand_in)
-                    if recorded_at(&read.input).is_none()
-                        && recorded_at(stand_in) == Some(stand_in.last_modified_epoch)
+                    if recorded_read(&read.input).is_none()
+                        && holds_recorded(stand_in)
                         && !read_directly(stand_in) =>
                 {
                     stand_in.clone()
@@ -328,7 +338,7 @@ pub(super) fn records_held_inputs(
             .map(|t| {
                 (
                     canonical_identifiers(&t.name),
-                    (t.last_modified_epoch, t.producer.clone()),
+                    (t.last_modified_epoch, t.producer.clone(), t.build),
                 )
             })
             .collect::<BTreeMap<_, _>>()

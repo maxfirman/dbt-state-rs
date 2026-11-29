@@ -1635,3 +1635,303 @@ async fn a_same_sql_upstream_rebuild_after_the_read_is_drift() {
         );
     }
 }
+
+/// Prod's upstream rebuilt with the same SQL over newer input data,
+/// reporting `reported`.
+async fn rebuild_prod_upstream(sc: &Scenario, reported: i64) {
+    let rebuild = sc
+        .execute_id(
+            upstream(PROD_SCHEMA, "UP")
+                .upstream(&relation(PROD_SCHEMA, "IN_UP"), INPUT_EPOCH + 1)
+                .own_epoch(Some(PROD_UP_EPOCH)),
+        )
+        .await;
+    assert!(sc.confirm(&rebuild, transient_at(reported)).await);
+}
+
+/// Prod's downstream is submitted over its upstream's build; the upstream
+/// is then rebuilt with the same SQL over newer input data, reporting its
+/// original epoch, and the downstream's confirmation arrives after the
+/// rebuild's. The downstream read the build current at its submit,
+/// whenever it confirmed: at zero Lag tolerance dev's copy of it rebuilds.
+#[tokio::test]
+async fn a_late_downstream_confirmation_does_not_hide_an_upstream_rebuild() {
+    let server = start_server().await;
+    let sc = Scenario::connect(&server).await.at(NOW);
+    let prod_up = relation(PROD_SCHEMA, "UP");
+    sc.build(upstream(PROD_SCHEMA, "UP"), PROD_UP_EPOCH).await;
+    let prod_dn = sc
+        .execute_id(downstream(
+            ExecutionType::Merge,
+            PROD_SCHEMA,
+            "SM",
+            &prod_up,
+            PROD_UP_EPOCH,
+            None,
+        ))
+        .await;
+    rebuild_prod_upstream(&sc, PROD_UP_EPOCH).await;
+    assert!(sc.confirm(&prod_dn, transient_at(PROD_DN_EPOCH)).await);
+    let copy = register(&sc, ExecutionType::Merge, "SM", "SM", PROD_DN_EPOCH).await;
+    assert!(sc.confirm(&copy, transient_at(COPY_EPOCH)).await);
+    let post_copy = downstream(
+        ExecutionType::Merge,
+        DEV_SCHEMA,
+        "SM",
+        &prod_up,
+        PROD_UP_EPOCH,
+        Some(COPY_EPOCH),
+    );
+    assert_eq!(sc.verdict(post_copy).await, "ready_to_execute");
+}
+
+/// Prod's downstream reads its upstream's build; then the upstream is
+/// rebuilt with the same SQL over newer input data, reporting the same
+/// epoch. Dev copies prod's upstream and downstream. Dev's copy of the
+/// upstream holds the rebuild, which the copied downstream did not read:
+/// at zero Lag tolerance dev's downstream rebuilds. Without the rebuild it
+/// is reused over the copy (the control).
+#[tokio::test]
+async fn a_copy_of_a_rebuilt_upstream_is_not_the_build_the_downstream_read() {
+    for rebuilt in [false, true] {
+        let server = start_server().await;
+        let sc = Scenario::connect(&server).await.at(NOW);
+        let prod_up = relation(PROD_SCHEMA, "UP");
+        let dev_up = relation(DEV_SCHEMA, "UP");
+        sc.build(upstream(PROD_SCHEMA, "UP"), PROD_UP_EPOCH).await;
+        sc.build_with(
+            downstream(
+                ExecutionType::Merge,
+                PROD_SCHEMA,
+                "SM",
+                &prod_up,
+                PROD_UP_EPOCH,
+                None,
+            ),
+            transient_at(PROD_DN_EPOCH),
+        )
+        .await;
+        if rebuilt {
+            rebuild_prod_upstream(&sc, PROD_UP_EPOCH).await;
+        }
+        let up_copy = register(&sc, ExecutionType::Full, "UP", "UP", PROD_UP_EPOCH).await;
+        assert!(sc.confirm(&up_copy, transient_at(COPY_EPOCH - 1_000)).await);
+        let copy = register(&sc, ExecutionType::Merge, "SM", "SM", PROD_DN_EPOCH).await;
+        assert!(sc.confirm(&copy, transient_at(COPY_EPOCH)).await);
+        let post_copy = downstream(
+            ExecutionType::Merge,
+            DEV_SCHEMA,
+            "SM",
+            &dev_up,
+            COPY_EPOCH - 1_000,
+            Some(COPY_EPOCH),
+        );
+        assert_eq!(
+            sc.verdict(post_copy).await,
+            if rebuilt {
+                "ready_to_execute"
+            } else {
+                "skip_execution"
+            },
+            "rebuilt: {rebuilt}"
+        );
+    }
+}
+
+/// Prod's downstream reads its upstream's build; then a copy of another
+/// build of the upstream's logic replaces prod's upstream, reporting the
+/// same epoch. Dev's copy of the downstream, which read the replaced
+/// build, rebuilds over prod's upstream at zero Lag tolerance.
+#[tokio::test]
+async fn a_copy_over_the_read_upstream_replaces_the_build_the_downstream_read() {
+    let server = start_server().await;
+    let sc = Scenario::connect(&server).await.at(NOW);
+    let prod_up = relation(PROD_SCHEMA, "UP");
+    sc.build(upstream(PROD_SCHEMA, "UP"), PROD_UP_EPOCH).await;
+    sc.build_with(
+        downstream(
+            ExecutionType::Merge,
+            PROD_SCHEMA,
+            "SM",
+            &prod_up,
+            PROD_UP_EPOCH,
+            None,
+        ),
+        transient_at(PROD_DN_EPOCH),
+    )
+    .await;
+    sc.build(
+        upstream(DEV_SCHEMA, "UP").upstream(&relation(DEV_SCHEMA, "IN_UP"), INPUT_EPOCH + 1),
+        DEV_UP_EPOCH,
+    )
+    .await;
+    let replacement = sc
+        .register_clone(
+            demo::copy(&relation(DEV_SCHEMA, "UP"), &prod_up)
+                .execution_type(ExecutionType::Full)
+                .source_epoch(DEV_UP_EPOCH - 379)
+                .label("dbt_node_unique_id", "model.jaffle_shop.up"),
+        )
+        .await
+        .expect("RegisterClone")
+        .ready_to_clone
+        .expect("the copy is granted")
+        .request_id;
+    assert!(sc.confirm(&replacement, transient_at(PROD_UP_EPOCH)).await);
+    let copy = register(&sc, ExecutionType::Merge, "SM", "SM", PROD_DN_EPOCH).await;
+    assert!(sc.confirm(&copy, transient_at(COPY_EPOCH)).await);
+    let post_copy = downstream(
+        ExecutionType::Merge,
+        DEV_SCHEMA,
+        "SM",
+        &prod_up,
+        PROD_UP_EPOCH,
+        Some(COPY_EPOCH),
+    );
+    assert_eq!(sc.verdict(post_copy).await, "ready_to_execute");
+}
+
+/// Dev built its downstream over its own upstream; then a copy of prod's
+/// downstream is granted into dev's relation. Dev's next submit reports
+/// the copied table's metadata epoch, prod's, which is not later than dev's
+/// build: the relation may hold the copy's rows, so it rebuilds, whether
+/// or not the copy's confirmation has arrived.
+#[tokio::test]
+async fn a_copy_over_a_dev_build_blocks_its_reuse_while_unconfirmed() {
+    for confirmed in [false, true] {
+        let server = start_server().await;
+        let sc = Scenario::connect(&server).await.at(NOW);
+        let prod_up = relation(PROD_SCHEMA, "UM");
+        let dev_up = relation(DEV_SCHEMA, "UM");
+        sc.build(upstream(PROD_SCHEMA, "UM"), PROD_UP_EPOCH).await;
+        sc.build(upstream(DEV_SCHEMA, "UM"), DEV_UP_EPOCH).await;
+        sc.build_with(
+            downstream(
+                ExecutionType::Merge,
+                PROD_SCHEMA,
+                "DM",
+                &prod_up,
+                PROD_UP_EPOCH,
+                None,
+            ),
+            transient_at(PROD_DN_EPOCH),
+        )
+        .await;
+        let dev = downstream(
+            ExecutionType::Merge,
+            DEV_SCHEMA,
+            "DM",
+            &dev_up,
+            DEV_UP_EPOCH,
+            None,
+        );
+        sc.build_with(dev.clone(), transient_at(DEV_UP_EPOCH + 1_000))
+            .await;
+        let copy = register(&sc, ExecutionType::Merge, "DM", "DM", PROD_DN_EPOCH).await;
+        if confirmed {
+            assert!(sc.confirm(&copy, transient_at(COPY_EPOCH)).await);
+        }
+        let next = dev.own_epoch(Some(PROD_DN_EPOCH - 379));
+        assert_eq!(
+            sc.verdict(next).await,
+            "ready_to_execute",
+            "confirmed: {confirmed}"
+        );
+    }
+}
+
+/// After prod's W confirms at epoch 300, X and Y, of other SQL each, are
+/// granted, overlap, and confirm at 200 and 250: both follow W, and Y
+/// reports the later completion. Y is the relation's current state in
+/// either delivery order: it is reused at 250, and X is not, even
+/// ignoring External modifications.
+#[tokio::test]
+async fn overlapping_writes_keep_their_reported_order_in_either_delivery_order() {
+    for x_first in [true, false] {
+        let server = start_server().await;
+        let sc = Scenario::connect(&server).await;
+        let prod_up = relation(PROD_SCHEMA, "UP");
+        sc.build(upstream(PROD_SCHEMA, "UP"), PROD_UP_EPOCH).await;
+        let build = |marker: &str| {
+            downstream(
+                ExecutionType::Merge,
+                PROD_SCHEMA,
+                "SM",
+                &prod_up,
+                PROD_UP_EPOCH,
+                None,
+            )
+            .sql(&format!(
+                "select id, v, '{marker}' as m from CDO_DEMO_DB.prod_state_demo.up"
+            ))
+        };
+        let at = |offset: i64| PROD_DN_EPOCH + offset;
+        sc.build_with(build("w"), transient_at(at(300))).await;
+        let x = sc.execute_id(build("x").own_epoch(Some(at(300)))).await;
+        let y = sc.execute_id(build("y").own_epoch(Some(at(300)))).await;
+        let deliveries = if x_first {
+            [(&x, at(200)), (&y, at(250))]
+        } else {
+            [(&y, at(250)), (&x, at(200))]
+        };
+        for (id, epoch) in deliveries {
+            assert!(sc.confirm(id, transient_at(epoch)).await);
+        }
+        assert_eq!(
+            sc.verdict(build("y").own_epoch(Some(at(250)))).await,
+            "skip_execution",
+            "x first: {x_first}"
+        );
+        assert_eq!(
+            sc.verdict(
+                build("x")
+                    .own_epoch(Some(at(250)))
+                    .ignore_external_modifications()
+            )
+            .await,
+            "ready_to_execute",
+            "x first: {x_first}"
+        );
+    }
+}
+
+/// Prod's upstream is rebuilt with the same SQL over newer input data,
+/// reporting its original epoch, after prod's downstream read it. The
+/// downstream's rebuild is explained by that upstream, as when the rebuild
+/// reports a later epoch.
+#[tokio::test]
+async fn a_rebuild_for_a_same_epoch_upstream_rebuild_is_explained() {
+    for offset in [0, 100] {
+        let server = start_server().await;
+        let sc = Scenario::connect(&server).await.at(NOW);
+        let prod_up = relation(PROD_SCHEMA, "UP");
+        sc.build(upstream(PROD_SCHEMA, "UP"), PROD_UP_EPOCH).await;
+        let dn = |up_epoch: i64, own: Option<i64>| {
+            downstream(
+                ExecutionType::Merge,
+                PROD_SCHEMA,
+                "SM",
+                &prod_up,
+                up_epoch,
+                own,
+            )
+        };
+        sc.build_with(dn(PROD_UP_EPOCH, None), transient_at(PROD_DN_EPOCH))
+            .await;
+        rebuild_prod_upstream(&sc, PROD_UP_EPOCH + offset).await;
+        let x = sc
+            .expect_execute(dn(PROD_UP_EPOCH + offset, Some(PROD_DN_EPOCH)))
+            .await;
+        let tree = explained(&sc, x.execution_decision_id.as_deref().unwrap()).await;
+        assert!(
+            tree.iter().any(|line| line.trim() == prod_up),
+            "offset {offset}: {tree:#?}"
+        );
+        assert!(
+            tree.iter().any(|line| line.contains("updated after")
+                || line.contains("out of date")
+                || line.contains("outdated")),
+            "offset {offset}: {tree:#?}"
+        );
+    }
+}

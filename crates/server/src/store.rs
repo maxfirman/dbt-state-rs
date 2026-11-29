@@ -26,12 +26,13 @@ pub struct InputTable {
     /// every other input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_copy: Option<String>,
-    /// When the input's current ordinary build was granted, in its
-    /// organization's write order (#271): a build that had confirmed before
-    /// then read rows that build since replaced, whatever epoch the input
-    /// reports. Set by the submit decision, never stored.
-    #[serde(skip)]
-    pub written_seq: Option<i64>,
+    /// The recorded build whose rows the input held when it was read
+    /// (#271), by `executions.id`: the input's current ordinary build, or
+    /// for a copy the build it holds (`Store::held_build`). Recorded with a
+    /// `Build` producer; `None` when no such build is known. Another build
+    /// with the same logic and epoch still changed the input's rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<i64>,
 }
 
 impl InputTable {
@@ -49,7 +50,7 @@ impl InputTable {
             last_modified_epoch: epoch,
             producer: Producer::Unrecorded,
             read_copy: None,
-            written_seq: None,
+            build: None,
         }
     }
 }
@@ -225,10 +226,6 @@ pub struct ExecutionRow {
     /// Migration 0040: the epoch the relation's writes are ordered by
     /// (`store::history::PHYSICAL_ORDER`), at least the reported one.
     pub order_epoch: Option<i64>,
-    /// When the build whose inputs this row is judged by had read them, in
-    /// the write order (#271): its own confirmation, or for a copy the
-    /// confirmation of the build it holds. Not a column.
-    pub inputs_read_seq: Option<i64>,
     /// A Snowflake data test's versioned history key (#200); `None` on every
     /// other row and on data tests recorded before the key, which never match.
     pub data_test_key: Option<String>,
@@ -400,7 +397,6 @@ impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for ExecutionRow {
             granted_seq: row.try_get("granted_seq")?,
             confirmed_seq: row.try_get("confirmed_seq")?,
             order_epoch: row.try_get("order_epoch")?,
-            inputs_read_seq: row.try_get("confirmed_seq")?,
             data_test_key: row.try_get("data_test_key")?,
             confirmed_at_ms: row.try_get("confirmed_at_ms")?,
             display_submitted_at_ms: row.try_get("display_submitted_at_ms")?,
@@ -768,6 +764,7 @@ impl Store {
                       AND source.status = 'confirmed'
                     -- The relation's physical order (`PHYSICAL_ORDER`, #271).
                     ORDER BY source.order_epoch DESC NULLS FIRST,
+                             source.last_modified_epoch DESC NULLS FIRST,
                              source.confirmed_seq DESC NULLS LAST,
                              source.confirmed_at DESC NULLS LAST, source.id DESC
                     LIMIT 1

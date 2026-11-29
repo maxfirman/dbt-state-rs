@@ -1044,7 +1044,7 @@ mod tests {
                     last_modified_epoch: Some(7),
                     producer: crate::store::Producer::NoBuild,
                     read_copy: None,
-                    written_seq: None,
+                    build: None,
                 },
                 // An incremental's own observed target is deliberately not a
                 // resolved producer or a genuine upstream of its copied result.
@@ -1053,7 +1053,7 @@ mod tests {
                     last_modified_epoch: Some(20),
                     producer: crate::store::Producer::Unrecorded,
                     read_copy: None,
-                    written_seq: None,
+                    build: None,
                 },
             ],
             ..seed_load()

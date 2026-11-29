@@ -59,7 +59,7 @@ pub(crate) fn stand_in(
         last_modified_epoch: source.last_modified_epoch,
         producer: Producer::Build(source.producer_identity()),
         read_copy: Some(read.name.clone()),
-        written_seq: None,
+        build: Some(source.id),
     })
 }
 

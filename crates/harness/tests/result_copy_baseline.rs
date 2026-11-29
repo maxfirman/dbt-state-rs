@@ -115,6 +115,13 @@ impl<'a> History<'a> {
                 execution_step(id);
             }
         }
+        if let Some(inputs) = row["input_tables"].as_array_mut() {
+            for input in inputs {
+                if let Some(id) = input.get_mut("build") {
+                    execution_step(id);
+                }
+            }
+        }
         // Pin the persisted identity, input evidence, publication and
         // physical outcome. UI metadata and wall-clock row creation vary
         // independently of the copy lifecycle.
