@@ -618,36 +618,40 @@ from. As the Reuse candidate it is judged as that build
   hundred milliseconds before the confirmation; before #271 only an equal
   epoch recorded the build, so a copy requested with the metadata epoch
   recorded none (in both captures above).
-- *A write that may have come between leaves the build unknown.* An epoch
-  no later than the current build's confirmation does not show which build
-  wrote it when another write overlapped: a build submitted earlier can
-  confirm after a later one overwrote the relation, and two writers can
-  report one epoch. Whenever the build is relied on (`Store::held_build`,
-  Stand-ins), another write to the source counts against it
-  (`Store::source_overwritten`) when it is:
-  - confirmed at an epoch between the build's and the copy's, both
-    included, or at an unknown epoch. When the copy reports an epoch before
-    its build the interval spans both, so a conflict at either still counts.
-    A write granted after the copy confirmed is excluded: it cannot have
-    supplied the copy's rows (`executions.inserted_pending`,
-    `confirmed_through_id`, migration 0041). An outcome delivered by
-    RecordExecutions is judged by its epoch whenever it arrives: it can
-    describe an older write;
-  - pending when the copy was registered or granted, or when it confirmed
-    (`executions.clone_source_pending_writes`, migrations 0040 and 0041: only
-    then can it be seen), and still pending, or since completed at an epoch
-    no later than the copy's. It overlapped the copy, so an epoch before
-    the build does not show it wrote first;
-  - on a copy recorded before these were captured (their columns NULL
-    after the upgrade, as distinct from an empty list), any write to the
-    source still pending: which were pending then is unknown.
+- *A write that may have come between leaves the build unknown.* A
+  client's epochs do not order overlapping writes: a build submitted
+  earlier can confirm after a later one overwrote the relation, two writers
+  can report one epoch, and one granted after the build completed can
+  report an earlier epoch. So whenever the build is relied on
+  (`Store::held_build`, Stand-ins), another write W to the source counts
+  against it (`Store::source_overwritten`) unless the server's own order,
+  or a later epoch, rules W out:
+  - W was granted after the copy confirmed: not visible in the snapshot the
+    copy's confirmation was decided in (`executions.confirm_snapshot`), so
+    W's client was told to write after the copy's client had read;
+  - W confirmed before the build was granted: visible in the snapshot the
+    build's grant was decided in (`grant_snapshot`), so W's client had
+    finished writing;
+  - W completed at an epoch after the copy's.
 
-  Its epoch and the server's known order decide, not the order in which
-  confirmations arrive
-  ([Physical completion ordering](#physical-completion-ordering-and-unknown-epochs)).
-  A copy registered or confirmed while a write to its source is pending is
-  therefore resolved once that write completes. One never confirmed leaves
-  its copies without a known build, and each rebuilds once.
+  The order is transaction visibility (migration 0040: `inserted_xid`,
+  `confirmed_xid`, both snapshots), scoped to the relation's own writes, so
+  another organization's write, an id allocated before its transaction
+  commits, and the order in which confirmations arrive change nothing. A
+  pending W counts unless granted after the copy confirmed.
+
+  A recorded outcome (RecordExecutions, `inserted_pending = false`) has no
+  grant and can describe an older write whenever it arrives: it counts at
+  an epoch between the build's and the copy's, in either order, or at an
+  unknown one.
+
+  Rows written before migration 0040 have no order; an insert or
+  confirmation then preceded every snapshot recorded since. A build
+  granted before the upgrade cannot rule W out by its grant: W inserted and
+  confirmed before the upgrade too is placed by an epoch before both, and
+  any other W, including one in flight at the upgrade, counts unless ruled
+  out as above. A write that is never confirmed leaves its relation's
+  copies without a known build, and each rebuilds once.
 - *DuckDB's client proves the build it copied.* It checks the source's
   evidence against the epoch the server required in the transaction that
   reads its rows, and builds otherwise (`Warehouse::copy_validates_source`).
@@ -664,9 +668,11 @@ from. As the Reuse candidate it is judged as that build
   never confirmed stays pending, its relation is copied on each submit
   instead of reused: a cost in copies, never in rows.
 - *A source with an overlapping write is not copied from.* The Result copy
-  search passes over a candidate, ordinary or a copy, while another write to
-  its relation is pending or confirmed at its epoch or later (except on
-  DuckDB, as above): a copy of it could hold that write's rows. A decision
+  search passes over a candidate, ordinary or a copy, whose relation's
+  current state is no longer the execution it selected (replaced since the
+  lookup: a grant would name the selected execution's epoch over other
+  rows), or which another write to its relation, pending or confirmed at its
+  epoch or later, may have overwritten (except on DuckDB, as above). A decision
   that only reports the candidate as its equivalent (the chain limit, a kind
   not copied on submit) still does.
 - *It is reused only over the inputs that build read*, each by name or as

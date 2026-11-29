@@ -191,16 +191,14 @@ Do not weaken these without new evidence.
   [ADR 0007](adr/0007-lag-tolerance-and-upstream-producers.md#client-requested-copies)).
   Registration records the source build when the request's source epoch is
   no later than its confirmation, as the client's metadata epoch is, and no
-  write to the source is pending; it is unknown while another write to the
-  source that was pending at the copy's registration or confirmation stays
-  pending or once it completes no later than the copy, or when one is
-  confirmed at an epoch between the build's and the copy's and was not
-  granted after the copy confirmed, whenever its confirmation arrives
-  (equal epochs cannot tell writers apart; a write after the copy is no
-  overlap). A copy recorded before migrations 0040 and 0041 counts every
-  write to its source still pending; one that was pending at its
-  confirmation and completed before the upgrade, at an epoch before the
-  build, cannot be found (open).
+  write to the source is pending; it is unknown when another write to the
+  source may have come between the build and the copy's read, by the
+  server's transaction order (granted before the copy confirmed, not
+  confirmed before the build was granted, not completed at an epoch after
+  the copy's), or is a recorded outcome at an epoch between the build's and
+  the copy's. A build granted before migration 0040 places writes settled
+  before the upgrade by an epoch before both; one that completed at an
+  earlier epoch while overlapping such a build cannot be found (open).
   DuckDB is exempt: its client validates the source in the copy's
   transaction. A copy whose own relation has another write pending or at
   its epoch or later is not reused, copied from, or read as its build, and

@@ -1348,10 +1348,11 @@ Lifecycle:
   `explain_incremental_copy_history.jsonl`, #93).
 - A copy records no inputs. It holds the rows of the build it was copied
   from, unless another write to the source may have come between that
-  build and the copy's completion (pending at the copy's registration or
-  confirmation and not since completed after it, or confirmed at an epoch
-  from the build's through the copy's unless granted after the copy
-  confirmed, whenever its confirmation arrives; not on DuckDB, whose
+  build and the copy's read: any write not granted after the copy
+  confirmed, not confirmed before the build was granted and not completed
+  at an epoch after the copy's, by the server's own transaction order and
+  whenever its confirmation arrives, or a recorded outcome at an epoch from
+  the build's through the copy's (not on DuckDB, whose
   client validates the source in the copy's transaction) or to the copy's
   own relation after it (pending, or at its epoch or later), and is reused
   only when that build read the submit's inputs,

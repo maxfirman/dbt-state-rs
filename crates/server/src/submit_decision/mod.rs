@@ -1303,27 +1303,37 @@ async fn revalidate_copy_candidate(
     Ok(None)
 }
 
-/// Whether another write may have overwritten `source_table`, a copy
-/// source, since its current state was written (#271,
-/// [`Store::overlapping_write`]). Not on a Warehouse whose client checks the
-/// source in the transaction that reads it (`Warehouse::copy_validates_source`):
-/// it builds instead.
+/// Whether `equivalent`, the selected copy source, may no longer hold the
+/// execution the plan copies (#271): its relation's current state is
+/// another execution (it was replaced since it was selected; the grant
+/// would name the selected one's epoch over other rows), or another write
+/// may have overwritten it since ([`Store::overlapping_write`]). Not on a
+/// Warehouse whose client checks the source in the transaction that reads
+/// it (`Warehouse::copy_validates_source`): it builds instead.
 async fn equivalent_relation_overwritten(
     store: &Store,
     org_id: &str,
     req: &qc::SubmitEnrichedSqlRequest,
     table_namespace: &str,
-    source_table: &str,
+    equivalent: &result_copy::CloneEquivalent,
 ) -> sqlx::Result<bool> {
     if Warehouse::from_dialect(&req.dialect).copy_validates_source() {
         return Ok(false);
     }
     let Some(current) = store
-        .current_target_state(org_id, source_table, Some(table_namespace), &req.dialect)
+        .current_target_state(
+            org_id,
+            &equivalent.source_table,
+            Some(table_namespace),
+            &req.dialect,
+        )
         .await?
     else {
         return Ok(true);
     };
+    if current.id != equivalent.source_execution_id {
+        return Ok(true);
+    }
     store.overlapping_write(org_id, &current).await
 }
 
@@ -1573,7 +1583,7 @@ async fn result_copy_fallback(
                 org_id,
                 req,
                 lookup.table_namespace,
-                &equivalent.source_table,
+                &equivalent,
             )
             .await?;
         let plan = result_copy::plan_submit(req, equivalent);

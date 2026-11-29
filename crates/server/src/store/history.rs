@@ -701,28 +701,28 @@ impl Store {
         .await
     }
 
-    /// Whether another write to `source`'s Target relation may have come
-    /// between `source`'s build and `copy`'s completion, so the copy may hold
-    /// its rows instead (#271):
+    /// Whether another write W to `source`'s Target relation may have come
+    /// between `source`'s write and `copy`'s read of it, so the copy may hold
+    /// W's rows instead (#271). The server's own order rules W out when it
+    /// shows W did not overlap: W was granted after the copy confirmed (not
+    /// visible in its `confirm_snapshot`: W's client was told to write after
+    /// the copy's client had read), or W confirmed before `source` was
+    /// granted (visible in its `grant_snapshot`: W's client had finished
+    /// writing). So does an epoch after the copy's, which shows W completed
+    /// after it. An epoch before the build's does not: a client's epoch for
+    /// overlapping writes does not order them. Every other W, pending or
+    /// confirmed, counts, whichever confirmation arrived first.
     ///
-    /// - one confirmed at an epoch between `source`'s and `copy`'s, both
-    ///   included, or at an unknown epoch, unless it was granted after the
-    ///   copy confirmed (a submit or registration with a greater id than
-    ///   `confirmed_through_id`). A recorded outcome is judged by its epoch
-    ///   whenever it arrives: it can describe an older write;
-    /// - one pending when the copy was registered, granted or confirmed
-    ///   (`clone_source_pending_writes`) that is still pending, or completed
-    ///   at an epoch no later than the copy's. It overlapped the copy, so an
-    ///   epoch before the build does not show it wrote first: a build
-    ///   submitted earlier can confirm after a later one overwrote the
-    ///   relation;
-    /// - on a copy recorded before those writes were captured, every write
-    ///   to the source still pending.
+    /// A recorded outcome (RecordExecutions) has no grant and can describe
+    /// an older write whenever it arrives: only its epoch places it, counted
+    /// from `source`'s epoch through the copy's, in either order, or when
+    /// unknown.
     ///
-    /// When the epochs put the copy before its build, the window spans both,
-    /// so a write at either epoch still counts. Read whenever the copy's
-    /// build is relied on, so the answer does not depend on the order in
-    /// which the writes' confirmations arrive.
+    /// Rows written before migration 0040 have no order: an insert or
+    /// confirmation then preceded every snapshot recorded since. When
+    /// `source` was granted before it, W inserted and confirmed before the
+    /// upgrade is placed by its epoch before both; any other W, including
+    /// one in flight at the upgrade, counts unless ruled out.
     ///
     /// A Warehouse whose client checks the source's evidence in the
     /// transaction that reads its rows (`Warehouse::copy_validates_source`:
@@ -736,36 +736,51 @@ impl Store {
         if Warehouse::from_dialect(&copy.dialect).copy_validates_source() {
             return Ok(false);
         }
-        let (Some(built), Some(copied)) = (source.last_modified_epoch, copy.last_modified_epoch)
-        else {
+        if source.last_modified_epoch.is_none() || copy.last_modified_epoch.is_none() {
             return Ok(true);
-        };
+        }
         sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM executions WHERE org_id = $1 AND id <> $2 \
-             AND warehouse_family = $3 AND physical_target_key = $4 \
-             AND NULLIF(table_namespace, '') IS NOT DISTINCT FROM $5 \
-             AND ((status = 'confirmed' \
-                   AND (last_modified_epoch IS NULL \
-                        OR last_modified_epoch BETWEEN LEAST($6, $7) AND GREATEST($6, $7)) \
-                   AND NOT (inserted_pending IS TRUE AND $9::bigint IS NOT NULL AND id > $9)) \
-                  OR (id = ANY($8) AND (status = 'pending' OR last_modified_epoch IS NULL \
-                      OR last_modified_epoch <= GREATEST($6, $7))) \
-                  OR ($8::bigint[] IS NULL AND status = 'pending')))",
+            r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM executions a
+                JOIN executions c ON c.org_id = a.org_id AND c.id = $3
+                JOIN executions w
+                  ON w.org_id = a.org_id
+                 AND w.warehouse_family = a.warehouse_family
+                 AND NULLIF(w.table_namespace, '') IS NOT DISTINCT FROM NULLIF(a.table_namespace, '')
+                 AND w.physical_target_key = a.physical_target_key
+                 AND w.id <> a.id
+                WHERE a.org_id = $1 AND a.id = $2
+                  AND CASE WHEN w.inserted_pending IS FALSE THEN
+                        -- A recorded outcome: its epoch alone.
+                        w.last_modified_epoch IS NULL
+                        OR w.last_modified_epoch BETWEEN LEAST(a.last_modified_epoch, c.last_modified_epoch)
+                                                     AND GREATEST(a.last_modified_epoch, c.last_modified_epoch)
+                      ELSE NOT (
+                        -- Granted after the copy confirmed.
+                        (c.confirm_snapshot IS NOT NULL AND w.inserted_xid IS NOT NULL
+                         AND NOT pg_visible_in_snapshot(w.inserted_xid, c.confirm_snapshot))
+                        -- Completed after the copy.
+                        OR (w.status = 'confirmed'
+                            AND w.last_modified_epoch > GREATEST(a.last_modified_epoch, c.last_modified_epoch))
+                        -- Confirmed before the build was granted.
+                        OR (w.status = 'confirmed' AND a.grant_snapshot IS NOT NULL
+                            AND (w.confirmed_xid IS NULL
+                                 OR pg_visible_in_snapshot(w.confirmed_xid, a.grant_snapshot)))
+                        -- The build granted before migration 0040, and W
+                        -- inserted and confirmed before it too, at an epoch
+                        -- before both.
+                        OR (a.grant_snapshot IS NULL AND w.status = 'confirmed'
+                            AND w.inserted_xid IS NULL AND w.confirmed_xid IS NULL
+                            AND w.last_modified_epoch < LEAST(a.last_modified_epoch, c.last_modified_epoch))
+                      ) END
+            )
+            "#,
         )
         .bind(org_id)
         .bind(source.id)
-        .bind(warehouse_family(&source.dialect))
-        .bind(Warehouse::physical_scope_key(
-            &source.dialect,
-            &source.target_table,
-        ))
-        .bind(crate::execution::non_blank_namespace(
-            source.table_namespace.as_deref(),
-        ))
-        .bind(built)
-        .bind(copied)
-        .bind(&copy.clone_source_pending_writes)
-        .bind(copy.confirmed_through_id)
+        .bind(copy.id)
         .fetch_one(&self.pool)
         .await
     }

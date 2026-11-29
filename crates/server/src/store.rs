@@ -209,14 +209,6 @@ pub struct ExecutionRow {
     /// it was made from. A data test reads the copy, while unchanged since
     /// the copy, as that build (`data_test_history`).
     pub clone_source_execution_id: Option<i64>,
-    /// Migrations 0040, 0041: the writes to the copy's source relation
-    /// pending when the copy was registered or granted, or when it confirmed
-    /// (#271, `Store::source_overwritten`). `None` on a copy recorded before
-    /// they were captured, and on every other row.
-    pub clone_source_pending_writes: Option<Vec<i64>>,
-    /// Migration 0041: on a copy, the greatest `executions.id` when it
-    /// confirmed; `None` before, and on every other row.
-    pub confirmed_through_id: Option<i64>,
     /// A Snowflake data test's versioned history key (#200); `None` on every
     /// other row and on data tests recorded before the key, which never match.
     pub data_test_key: Option<String>,
@@ -295,7 +287,7 @@ impl ExecutionRow {
         values_hash, dialect, table_namespace, node_unique_id, last_modified_epoch, \
         execution_runtime_ms, execution_results, input_tables, status, request_id, \
         clone_source_table, clone_source_inputs, display_submitted_at_ms, direct_copy_provenance, submit_copy_provenance, analyzed_copy_proof, producer_revision, \
-        clone_source_execution_id, clone_source_pending_writes, confirmed_through_id, data_test_key, node_binding_hash, \
+        clone_source_execution_id, data_test_key, node_binding_hash, \
         (extract(epoch from confirmed_at) * 1000)::bigint AS confirmed_at_ms";
 
     /// Decode the stored encodings of the recorded inputs (JSONB) and cached
@@ -383,8 +375,6 @@ impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for ExecutionRow {
                 .try_get::<Option<serde_json::Value>, _>("clone_source_inputs")?
                 .and_then(|v| serde_json::from_value(v).ok()),
             clone_source_execution_id: row.try_get("clone_source_execution_id")?,
-            clone_source_pending_writes: row.try_get("clone_source_pending_writes")?,
-            confirmed_through_id: row.try_get("confirmed_through_id")?,
             data_test_key: row.try_get("data_test_key")?,
             confirmed_at_ms: row.try_get("confirmed_at_ms")?,
             display_submitted_at_ms: row.try_get("display_submitted_at_ms")?,
@@ -602,23 +592,16 @@ impl Store {
                 execution_runtime_ms, execution_results, confirmed_at, clone_source_inputs,
                 node_profile_name, node_project_name, node_target_name, display_submitted_at_ms, node_macros_hash, direct_copy_provenance, submit_copy_provenance, analyzed_copy_proof, producer_revision,
                 data_test_key, clone_source_execution_id, principal_id, node_binding_hash,
-                fallback_input_tables, inserted_pending, clone_source_pending_writes
+                fallback_input_tables, inserted_pending, grant_snapshot, confirmed_xid,
+                confirm_snapshot
             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,
                       $21,$22,$23,$24,CASE WHEN $25 THEN now() END,$26,$27,$28,$29,$30,$31,$32,$33,$34,
                       $35,$36,$37,$38,$39,$40, NOT $25,
-                      -- A copy: the writes to its source pending now (#271).
-                      CASE WHEN $37::bigint IS NOT NULL THEN COALESCE((
-                          SELECT array_agg(other.id ORDER BY other.id)
-                          FROM executions held
-                          JOIN executions other
-                            ON other.org_id = held.org_id
-                           AND other.warehouse_family = held.warehouse_family
-                           AND NULLIF(other.table_namespace, '') IS NOT DISTINCT FROM NULLIF(held.table_namespace, '')
-                           AND other.physical_target_key = held.physical_target_key
-                           AND other.id <> held.id
-                           AND other.status = 'pending'
-                          WHERE held.org_id = $1 AND held.id = $37::bigint
-                      ), '{}'::bigint[]) END)
+                      -- The order this write became known in (#271,
+                      -- migration 0040): its grant, or its recorded outcome.
+                      CASE WHEN NOT $25 THEN pg_current_snapshot() END,
+                      CASE WHEN $25 THEN pg_current_xact_id() END,
+                      CASE WHEN $25 THEN pg_current_snapshot() END)
             "#,
         )
         .bind(&e.org_id)
@@ -777,37 +760,10 @@ impl Store {
                 fallback_input_tables = NULL,
                 clone_source_inputs = CASE WHEN $7 THEN NULL ELSE clone_source_inputs END,
                 clone_source_execution_id = CASE WHEN $7 THEN NULL ELSE clone_source_execution_id END,
-                -- The writes to the source still pending now, added to
-                -- those pending when the copy was registered or granted:
-                -- each may have written the source before the copy read it.
-                -- Only then can they be seen; their epochs, once known,
-                -- decide (`Store::source_overwritten`, #271). A copy
-                -- registered before migration 0041 keeps NULL: which were
-                -- pending at its registration is unknown.
-                clone_source_pending_writes = CASE
-                    WHEN $7 OR clone_source_execution_id IS NULL THEN NULL
-                    WHEN clone_source_pending_writes IS NULL THEN NULL
-                    ELSE ARRAY(
-                        SELECT DISTINCT pending_id FROM unnest(clone_source_pending_writes || COALESCE((
-                            SELECT array_agg(other.id)
-                            FROM executions held
-                            JOIN executions other
-                              ON other.org_id = held.org_id
-                             AND other.warehouse_family = held.warehouse_family
-                             AND NULLIF(other.table_namespace, '') IS NOT DISTINCT FROM NULLIF(held.table_namespace, '')
-                             AND other.physical_target_key = held.physical_target_key
-                             AND other.id <> held.id
-                             AND other.status = 'pending'
-                            WHERE held.org_id = executions.org_id
-                              AND held.id = executions.clone_source_execution_id
-                        ), '{}'::bigint[])) AS pending_id ORDER BY pending_id
-                    ) END,
-                -- Every row written after this one has a greater id: a
-                -- write granted later cannot have supplied the copy's rows.
-                confirmed_through_id = CASE
-                    WHEN clone_source_execution_id IS NOT NULL AND NOT $7
-                        THEN (SELECT max(id) FROM executions)
-                    END,
+                -- The order this confirmation became known in (#271,
+                -- migration 0040).
+                confirmed_xid = pg_current_xact_id(),
+                confirm_snapshot = pg_current_snapshot(),
                 -- A registered Databricks copy must still refer to the same
                 -- current physical source at publication. A raced source write
                 -- invalidates adoption evidence, without inventing a hosted

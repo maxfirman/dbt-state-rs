@@ -406,6 +406,11 @@ async fn persisted_execution(server: &support::TestServer, request_id: &str) -> 
         "execution_decision_id",
         "created_at",
         "display_submitted_at_ms",
+        // The order its write became known in (migration 0040, #271).
+        "inserted_xid",
+        "confirmed_xid",
+        "grant_snapshot",
+        "confirm_snapshot",
     ] {
         object.remove(per_request);
     }

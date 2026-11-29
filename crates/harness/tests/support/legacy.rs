@@ -447,15 +447,16 @@ pub async fn forget_copy_source_execution(db: &impl Db, target: &str) -> u64 {
         .await
 }
 
-/// Every `executions` row as migrations 0040 and 0041 leave a row written
-/// before them (#271): no captured pending source writes, no confirmation
-/// order on a copy, and no record of whether the row was written pending.
-pub async fn forget_copy_write_evidence(db: &impl Db) -> u64 {
+/// Every `executions` row as migration 0040 leaves a row written before it
+/// (#271): no write order (insert or confirmation transactions, grant or
+/// confirmation snapshots) and no record of whether it was written pending.
+/// Rows written after this call get the order again: an in-place upgrade.
+pub async fn forget_write_order(db: &impl Db) -> u64 {
     Rows::All
         .update(
             db,
-            "clone_source_pending_writes = NULL, confirmed_through_id = NULL, \
-             inserted_pending = NULL",
+            "inserted_pending = NULL, inserted_xid = NULL, confirmed_xid = NULL, \
+             grant_snapshot = NULL, confirm_snapshot = NULL",
             &[],
         )
         .await
