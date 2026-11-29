@@ -411,7 +411,9 @@ impl Store {
     /// (`clone_source_execution_id`, each a confirmed row of the organization).
     /// A copy holds exactly its source's result, so what that build recorded at
     /// build time is what the copy was computed from (#264). `None` when the
-    /// chain is broken or longer than 16 copies.
+    /// chain is broken or longer than 16 copies, or another write to a
+    /// source may have come between its build and the copy
+    /// ([`Store::source_overwritten`], #271).
     pub(crate) async fn held_build(
         &self,
         org_id: &str,
@@ -427,7 +429,12 @@ impl Store {
                 return Ok(None);
             };
             match self.execution_by_id(org_id, source_id).await? {
-                Some(source) if source.status == "confirmed" => row = source,
+                Some(source)
+                    if source.status == "confirmed"
+                        && !self.source_overwritten(org_id, &row, &source).await? =>
+                {
+                    row = source
+                }
                 _ => return Ok(None),
             }
         }
@@ -669,35 +676,83 @@ impl Store {
     }
 
     /// Whether a write other than `row` to `row`'s Target relation, in its
-    /// physical scope, could have come after it: one pending, or one
-    /// confirmed at an epoch not earlier than `row`'s, or at an unknown
-    /// epoch (#271). Equal epochs cannot tell the writers apart.
+    /// physical scope, may have come after it (#271): one confirmed at an
+    /// epoch not earlier than `row`'s (equal epochs cannot tell the writers
+    /// apart), or at an unknown one, or a pending one as `pending` counts
+    /// them. `row` with an unknown epoch proves nothing.
     pub(crate) async fn overlapping_write(
         &self,
         org_id: &str,
         row: &ExecutionRow,
+        pending: PendingWrites,
     ) -> sqlx::Result<bool> {
         let Some(epoch) = row.last_modified_epoch else {
             return Ok(true);
         };
-        sqlx::query_scalar(
+        let pending = match pending {
+            PendingWrites::Any => "status = 'pending'",
+            PendingWrites::SubmittedAfter => "(status = 'pending' AND id > $2)",
+            PendingWrites::Ignored => "false",
+        };
+        sqlx::query_scalar(&format!(
             "SELECT EXISTS (SELECT 1 FROM executions WHERE org_id = $1 AND id <> $2 \
-             AND warehouse_family = $3 \
-             AND NULLIF(table_namespace, '') IS NOT DISTINCT FROM $4 \
-             AND physical_target_key = $5 \
-             AND (status = 'pending' OR last_modified_epoch IS NULL OR last_modified_epoch >= $6))",
-        )
+             AND warehouse_family = $3 AND physical_target_key = $4 \
+             AND NULLIF(table_namespace, '') IS NOT DISTINCT FROM $5 \
+             AND ({pending} OR (status = 'confirmed' \
+                  AND (last_modified_epoch IS NULL OR last_modified_epoch >= $6))))"
+        ))
         .bind(org_id)
         .bind(row.id)
         .bind(warehouse_family(&row.dialect))
-        .bind(crate::execution::non_blank_namespace(
-            row.table_namespace.as_deref(),
-        ))
         .bind(Warehouse::physical_scope_key(
             &row.dialect,
             &row.target_table,
         ))
+        .bind(crate::execution::non_blank_namespace(
+            row.table_namespace.as_deref(),
+        ))
         .bind(epoch)
+        .fetch_one(&self.pool)
+        .await
+    }
+
+    /// Whether another confirmed write to `source`'s Target relation may
+    /// have come between `source`'s build and `copy`'s completion, so the
+    /// copy may hold its rows instead (#271): one at an epoch from
+    /// `source`'s through `copy`'s, both included, or at an unknown epoch.
+    /// A write before the build or after the copy completed is none. Read
+    /// whenever the copy's build is relied on, so the answer does not
+    /// depend on whether that write's record arrived before or after the
+    /// copy's confirmation.
+    pub(crate) async fn source_overwritten(
+        &self,
+        org_id: &str,
+        copy: &ExecutionRow,
+        source: &ExecutionRow,
+    ) -> sqlx::Result<bool> {
+        let (Some(built), Some(copied)) = (source.last_modified_epoch, copy.last_modified_epoch)
+        else {
+            return Ok(true);
+        };
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM executions WHERE org_id = $1 AND id <> $2 \
+             AND warehouse_family = $3 AND physical_target_key = $4 \
+             AND NULLIF(table_namespace, '') IS NOT DISTINCT FROM $5 \
+             AND status = 'confirmed' \
+             AND (last_modified_epoch IS NULL OR last_modified_epoch BETWEEN $6 AND $7))",
+        )
+        .bind(org_id)
+        .bind(source.id)
+        .bind(warehouse_family(&source.dialect))
+        .bind(Warehouse::physical_scope_key(
+            &source.dialect,
+            &source.target_table,
+        ))
+        .bind(crate::execution::non_blank_namespace(
+            source.table_namespace.as_deref(),
+        ))
+        .bind(built)
+        .bind(copied)
         .fetch_one(&self.pool)
         .await
     }
@@ -726,6 +781,19 @@ impl Store {
         .fetch_one(&self.pool)
         .await
     }
+}
+
+/// Which pending writes [`Store::overlapping_write`] counts as possibly
+/// after the row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PendingWrites {
+    /// Every one: none shows when it will write.
+    Any,
+    /// Only those submitted after the row (a higher id: rows are inserted
+    /// at submit).
+    SubmittedAfter,
+    /// None.
+    Ignored,
 }
 
 /// The current build a DuckDB incremental copy is made from

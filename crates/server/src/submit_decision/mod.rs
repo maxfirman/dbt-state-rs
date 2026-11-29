@@ -1280,25 +1280,43 @@ async fn revalidate_copy_candidate(
         return Ok(None);
     }
     let reads = crate::stand_in::input_reads(store, evidence).await?;
-    let proven = store
-        .held_build(org_id, candidate.clone())
-        .await?
-        .is_some_and(|held| {
-            copy_search::reads_as_recorded(
-                req,
-                evidence,
-                &reads,
-                &held,
-                copy_search::Bindings::OfEveryKind,
-            )
-            .is_some_and(|aligned| {
-                copy_search::records_held_inputs(evidence, candidate, &held, &aligned)
-            })
-        });
+    let overwritten = copy_overwritten(store, org_id, candidate).await?;
+    let proven = !overwritten
+        && store
+            .held_build(org_id, candidate.clone())
+            .await?
+            .is_some_and(|held| {
+                copy_search::reads_as_recorded(
+                    req,
+                    evidence,
+                    &reads,
+                    &held,
+                    copy_search::Bindings::OfEveryKind,
+                )
+                .is_some_and(|aligned| {
+                    copy_search::records_held_inputs(evidence, candidate, &held, &aligned)
+                })
+            });
     if !proven {
         selection.refuse_unproven_copy();
     }
     Ok(None)
+}
+
+/// Whether another write to `copy`'s own Target relation may have come
+/// after it, so the relation may not hold the copy's rows (#271): one
+/// confirmed at the copy's epoch or later (a writer that overwrote the copy
+/// before its confirmation can report the epoch the copy read), or at an
+/// unknown one, or pending and submitted after the copy. A write still
+/// pending from before the copy is not counted: as for an ordinary build's
+/// Target relation as built, and because a refused copy is copied again,
+/// so an abandoned write would refuse every later copy. A read of the
+/// relation by another node counts every pending write
+/// (`stand_in::input_reads`).
+async fn copy_overwritten(store: &Store, org_id: &str, copy: &ExecutionRow) -> sqlx::Result<bool> {
+    store
+        .overlapping_write(org_id, copy, crate::store::PendingWrites::SubmittedAfter)
+        .await
 }
 
 /// A client-requested copy the decision judged ([`judge_registered_copy`]):
@@ -1337,7 +1355,11 @@ async fn judge_registered_copy(
         .candidate
         .as_ref()
         .expect("a client-requested copy is the reuse candidate");
-    let held = store.held_build(org_id, copy.clone()).await?;
+    let held = if copy_overwritten(store, org_id, copy).await? {
+        None
+    } else {
+        store.held_build(org_id, copy.clone()).await?
+    };
     let reads = crate::stand_in::input_reads(store, evidence).await?;
     let proven = held.as_ref().and_then(|held| {
         copy_search::reads_as_recorded(
@@ -1510,6 +1532,19 @@ async fn result_copy_fallback(
             let Some(source) = source else {
                 break;
             };
+            // A source whose relation another write may have overwritten
+            // since it was written holds unknown rows: a copy when any
+            // other write to it is pending or confirmed at its epoch or
+            // later, an ordinary build when one is confirmed at its epoch
+            // (#271).
+            let pending = if source.clone_source_table.is_some() {
+                crate::store::PendingWrites::Any
+            } else {
+                crate::store::PendingWrites::Ignored
+            };
+            if store.overlapping_write(org_id, &source, pending).await? {
+                continue;
+            }
             // A copy is judged by the build it holds; one whose build cannot
             // be established is passed over.
             let Some(held) = store.held_build(org_id, source.clone()).await? else {

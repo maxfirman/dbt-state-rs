@@ -622,29 +622,41 @@ from. As the Reuse candidate it is judged as that build
   no later than the current build's confirmation does not show which build
   wrote it when another write overlapped: a build submitted earlier can
   confirm after a later one overwrote the relation, and two writers can
-  report one epoch. So the copy records no build while a write to the
-  source is pending at registration (`CopySourceBuild::pending_write`), and
-  its Confirm clears the recorded build when another write to that build's
-  Target relation is pending, or confirmed at an epoch not earlier than the
-  build's, or at an unknown one (`Store::confirm`). Equal epochs cannot tell
-  the writers apart. Only epochs order completed writes, as for current
-  state ([Physical completion ordering](#physical-completion-ordering-and-unknown-epochs)):
-  an older outcome delivered late (RecordExecutions) is no overlap, whatever
-  its row id. This is the barrier Databricks direct registrations use: a
-  submission cannot show which pending write completes last, so a source
-  with an abandoned pending write gives its RegisterClone copies no known
-  build, and each rebuilds once.
-- *A copy stands for its build only without an overlapping write to the
-  copy itself* (`stand_in::input_reads`, `Store::overlapping_write`). A
-  later read through the copy's relation (a Stand-in, for a downstream copy
-  or a data-test key) needs no other write to it pending, or confirmed at an
-  epoch not earlier than the copy's: an independent build that overwrote
-  the relation before the copy confirmed can still be pending, or report
-  the epoch the copy read after it. This is checked when the read relies on
-  it, not at the copy's Confirm, so an abandoned pending write costs the
-  reader one rebuild instead of leaving every later copy into the relation
-  without a build. The copy's own reuse by its Target relation keeps the
-  rule for an ordinary build (its Target relation as built).
+  report one epoch. So the copy has no known build when another write to
+  the source may have come between the build and the copy's completion:
+  - one pending while the copy is registered or confirmed
+    (`CopySourceBuild::pending_write`, `Store::confirm`; only then can a
+    pending write be seen);
+  - one confirmed at an epoch from the build's through the copy's, both
+    included, or at an unknown epoch (`Store::source_overwritten`). This is
+    read whenever the build is relied on (`Store::held_build`, Stand-ins),
+    so a record of that write delivered after the copy's confirmation
+    counts as one delivered before. A write strictly older than the build,
+    or after the copy completed, is no overlap, whatever its row id or
+    delivery order ([Physical completion ordering](#physical-completion-ordering-and-unknown-epochs)).
+
+  This is the barrier Databricks direct registrations use: a submission
+  cannot show which pending write completes last, so a source with an
+  abandoned pending write gives its RegisterClone copies no known build,
+  and each rebuilds once.
+- *A copy is evidence of its build only without an overlapping write to
+  the copy's own relation* (`Store::overlapping_write`): another write
+  confirmed at the copy's epoch or later (one that overwrote the copy
+  before its confirmation can report the epoch the copy read), or at an
+  unknown epoch, or pending. Which pending writes count depends on who
+  relies on the copy:
+  - a read through it by another node (a Stand-in, for a downstream copy or
+    a data-test key) and its selection as the source of another copy count
+    every pending write: refusing costs that reader one rebuild or another
+    source;
+  - its reuse by its own Target relation counts only one submitted after
+    the copy, as for an ordinary build's Target relation as built. A
+    refused copy is copied again, so a write abandoned before the copy
+    would refuse every later copy into the relation.
+
+  An ordinary build selected as a copy source is passed over when another
+  write is confirmed at its epoch (or at an unknown one): the epochs do not
+  show which rows its relation holds.
 - *It is reused only over the inputs that build read*, each by name or as
   its Stand-in at the exact recorded epoch, with each reference binding as
   that build's did, for every kind (`copy_search::reads_as_recorded`,

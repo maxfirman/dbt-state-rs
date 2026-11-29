@@ -16,7 +16,7 @@ mod support;
 use dbt_state_proto::query_cache as qc;
 use support::demo::{self, relation, transient_at, DEV_SCHEMA, NS, PROD_SCHEMA};
 use support::legacy;
-use support::scenario::{ExecutionType, Scenario, Submit};
+use support::scenario::{into_clone, variant, ExecutionType, Scenario, Submit};
 use support::start_server;
 
 const BASE: i64 = 1_795_864_600_000;
@@ -643,5 +643,143 @@ async fn a_copy_overwritten_before_it_confirms_stands_for_no_build() {
             Competitor::Pending | Competitor::ConfirmedAtTheCopysEpoch => "ready_to_execute",
         };
         assert_eq!(sc.verdict(post_copy).await, expected, "{competitor:?}");
+    }
+}
+
+/// A FULL model `M` of `schema` over `RAW.UP`, outside every Target's
+/// schema, so each Target submits the same logic, with `marker` in its SQL.
+fn table_over_raw(schema: &str, marker: &str) -> Submit {
+    let raw_up = relation("raw", "UP");
+    downstream(
+        ExecutionType::Full,
+        schema,
+        "M",
+        &raw_up,
+        PROD_UP_EPOCH,
+        None,
+    )
+    .sql(&format!(
+        "select id, v, '{marker}' as m from CDO_DEMO_DB.raw.up"
+    ))
+}
+
+/// Build A is copied from prod's `M` into dev's. Another write of other
+/// rows to dev's `M` lands after the copy's DDL and reports the epoch the
+/// copy reports, and the copy confirms last. Dev's relation may hold either
+/// write's rows: dev's submit of A must not reuse the copy (it copies A from
+/// prod, the proven source, or builds), and QA's submit of A must not copy
+/// from dev (it copies from prod). Without the competing write dev reuses
+/// the copy (the positive control).
+#[tokio::test]
+async fn an_overwritten_copy_is_neither_reused_nor_copied_from() {
+    for contended in [true, false] {
+        let server = start_server().await;
+        let sc = Scenario::connect(&server).await.at(NOW);
+        sc.build(upstream("raw", "UP"), PROD_UP_EPOCH).await;
+        sc.build_with(
+            table_over_raw(PROD_SCHEMA, "a"),
+            transient_at(PROD_DN_EPOCH),
+        )
+        .await;
+        let copy = register(&sc, ExecutionType::Full, "M", "M", PROD_DN_EPOCH).await;
+        if contended {
+            sc.build_with(table_over_raw(DEV_SCHEMA, "x"), transient_at(COPY_EPOCH))
+                .await;
+        }
+        // The copy confirms last, so it is the relation's current state.
+        let later = sc.at(NOW + 1_000);
+        assert!(later.confirm(&copy, transient_at(COPY_EPOCH)).await);
+        let sc = later;
+
+        let qa = sc
+            .submit(table_over_raw("qa_demo", "a").own_epoch(None))
+            .await;
+        let dev = sc
+            .submit(table_over_raw(DEV_SCHEMA, "a").own_epoch(Some(COPY_EPOCH)))
+            .await;
+        if contended {
+            assert_eq!(
+                into_clone(qa).clone_source,
+                relation(PROD_SCHEMA, "M"),
+                "QA copies from prod, not from the overwritten dev copy"
+            );
+            match variant(&dev) {
+                "ready_to_execute" => {}
+                "ready_to_clone" => assert_eq!(
+                    into_clone(dev).clone_source,
+                    relation(PROD_SCHEMA, "M"),
+                    "dev copies A again from prod"
+                ),
+                other => panic!("dev reused an overwritten copy: {other}"),
+            }
+        } else {
+            assert_eq!(into_clone(qa).clone_source, relation(DEV_SCHEMA, "M"));
+            assert_eq!(variant(&dev), "skip_execution");
+        }
+    }
+}
+
+/// Another write to prod's relation, reported by RecordExecutions, decides
+/// whether the copy of build A holds A's rows by its epoch alone, whether
+/// its record arrives before or after the copy's confirmation: from A's
+/// epoch through the copy's (both included) it may have overwritten A
+/// before the copy, so dev's submit of A rebuilds; strictly before A, or
+/// after the copy completed, it did not, and dev reuses the copy.
+#[tokio::test]
+async fn a_late_source_record_is_judged_by_its_epoch_alone() {
+    for (offset, reused) in [
+        (-3_000, true),
+        (0, false),
+        (50, false),
+        (COPY_EPOCH - PROD_DN_EPOCH + 50, true),
+    ] {
+        for recorded_before_confirm in [true, false] {
+            let server = start_server().await;
+            let sc = Scenario::connect(&server).await.at(NOW);
+            let prod_up = relation(PROD_SCHEMA, "UP");
+            sc.build(upstream(PROD_SCHEMA, "UP"), PROD_UP_EPOCH).await;
+            let build = |marker: &str| {
+                downstream(
+                    ExecutionType::Merge,
+                    PROD_SCHEMA,
+                    "SM",
+                    &prod_up,
+                    PROD_UP_EPOCH,
+                    None,
+                )
+                .sql(&format!(
+                    "select id, v, '{marker}' as m from CDO_DEMO_DB.prod_state_demo.up"
+                ))
+            };
+            sc.build_with(build("a"), transient_at(PROD_DN_EPOCH)).await;
+            let copy = register(&sc, ExecutionType::Merge, "SM", "SM", PROD_DN_EPOCH).await;
+            let other = build("c").record(transient_at(PROD_DN_EPOCH + offset));
+            if recorded_before_confirm {
+                assert_eq!(sc.record([other.clone()]).await.expect("record"), 1);
+            }
+            assert!(sc.confirm(&copy, transient_at(COPY_EPOCH)).await);
+            if !recorded_before_confirm {
+                assert_eq!(sc.record([other]).await.expect("record"), 1);
+            }
+            let dev_a = downstream(
+                ExecutionType::Merge,
+                DEV_SCHEMA,
+                "SM",
+                &prod_up,
+                PROD_UP_EPOCH,
+                Some(COPY_EPOCH),
+            )
+            .sql("select id, v, 'a' as m from CDO_DEMO_DB.prod_state_demo.up");
+            let expected = if reused {
+                "skip_execution"
+            } else {
+                "ready_to_execute"
+            };
+            assert_eq!(
+                sc.verdict(dev_a).await,
+                expected,
+                "other write at A{offset:+} ms, recorded before the copy's confirmation: {recorded_before_confirm}"
+            );
+        }
     }
 }

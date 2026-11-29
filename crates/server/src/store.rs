@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
 mod history;
+pub(crate) use history::PendingWrites;
 pub(crate) use history::{warehouse_family, QueryDiagnosticNamespaces, QueryDiagnosticReference};
 pub use history::{CopySource, CopySourceBuild};
 
@@ -756,14 +757,13 @@ impl Store {
                 clone_source_execution_id = CASE
                     WHEN $7 THEN NULL
                     -- A client-requested copy holds the build it recorded
-                    -- only while the epochs prove no other write to that
-                    -- build's Target relation came between (#271): none
-                    -- pending, none confirmed at an epoch not earlier than
-                    -- the build's. Equal epochs cannot tell the writers
-                    -- apart; a late delivery of an older outcome is no
-                    -- overlap. Otherwise which rows it holds is unknown. The
-                    -- copy's own relation is checked where a later read
-                    -- relies on it (`stand_in::input_reads`).
+                    -- only while no other write to that build's Target
+                    -- relation may have come between (#271): none pending
+                    -- (only now can a pending write be seen), none confirmed
+                    -- from the build's epoch through the copy's. The same
+                    -- confirmed window is read again wherever the build is
+                    -- relied on (`Store::source_overwritten`), so a record
+                    -- delivered after this confirmation counts too.
                     WHEN node_sql_hash IS NULL AND clone_source_execution_id IS NOT NULL
                         AND EXISTS (
                             SELECT 1 FROM executions held
@@ -776,7 +776,8 @@ impl Store {
                              AND (other.status = 'pending'
                                   OR other.last_modified_epoch IS NULL
                                   OR held.last_modified_epoch IS NULL
-                                  OR other.last_modified_epoch >= held.last_modified_epoch)
+                                  OR other.last_modified_epoch
+                                     BETWEEN held.last_modified_epoch AND $3::bigint)
                             WHERE held.org_id = executions.org_id
                               AND held.id = executions.clone_source_execution_id
                         ) THEN NULL

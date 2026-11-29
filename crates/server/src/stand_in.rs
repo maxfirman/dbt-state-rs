@@ -20,7 +20,7 @@
 //! [`stand_in`] is pure; [`input_reads`] reads the copies and their sources.
 
 use crate::execution::{self, ExecutionEvidence};
-use crate::store::{ExecutionRow, InputTable, Producer, Store};
+use crate::store::{ExecutionRow, InputTable, PendingWrites, Producer, Store};
 use std::collections::HashMap;
 
 /// `read`, an input as the submit reports it, read as the build its
@@ -99,7 +99,13 @@ pub(crate) async fn input_reads(
         // rows unknown (#271): an earlier writer can still be pending, or
         // report the epoch the copy reported.
         let copy = match copy {
-            Some((copy, _)) if store.overlapping_write(&evidence.org_id, copy).await? => None,
+            Some((copy, _))
+                if store
+                    .overlapping_write(&evidence.org_id, copy, PendingWrites::Any)
+                    .await? =>
+            {
+                None
+            }
             copy => copy,
         };
         let stand_in = match copy {
@@ -107,10 +113,18 @@ pub(crate) async fn input_reads(
                 if let std::collections::hash_map::Entry::Vacant(slot) = sources.entry(source_id) {
                     slot.insert(store.execution_by_id(&evidence.org_id, source_id).await?);
                 }
-                sources
-                    .get(&source_id)
-                    .and_then(Option::as_ref)
-                    .and_then(|source| stand_in(input, copy, source))
+                match sources.get(&source_id).and_then(Option::as_ref) {
+                    // A write to the source between its build and the copy
+                    // leaves the copy's rows unknown too.
+                    Some(source)
+                        if !store
+                            .source_overwritten(&evidence.org_id, copy, source)
+                            .await? =>
+                    {
+                        stand_in(input, copy, source)
+                    }
+                    _ => None,
+                }
             }
             None => None,
         };

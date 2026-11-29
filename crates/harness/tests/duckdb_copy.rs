@@ -167,12 +167,16 @@ async fn graph_copy_chain_supports_two_hops_and_rejects_a_third() {
     let mut previous = String::new();
     for (step, schema) in ["prod", "dev", "prod", "dev"].iter().enumerate() {
         if step == 3 {
-            // A later ordinary rebuild of an ancestor must not shorten the
-            // already confirmed third relation's two-hop provenance.
+            // A later ordinary rebuild of an ancestor, after the copy of it
+            // completed (40), must not shorten the already confirmed third
+            // relation's two-hop provenance. One at an epoch between the
+            // ancestor's copy and that copy's completion may have been
+            // copied instead, so it would leave the provenance unknown
+            // (#271, `Store::source_overwritten`).
             let rebuild = graph("dev")
                 .target("\"db\".\"dev\".\"result1\"")
                 .allow_clones(false);
-            sc.build_with(rebuild, duckdb_ctas_at(35)).await;
+            sc.build_with(rebuild, duckdb_ctas_at(45)).await;
         }
         let target = format!("\"db\".\"{schema}\".\"result{step}\"");
         let response = sc.submit(graph(schema).target(&target)).await;
