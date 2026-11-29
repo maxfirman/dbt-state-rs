@@ -446,3 +446,17 @@ pub async fn forget_copy_source_execution(db: &impl Db, target: &str) -> u64 {
         .update(db, "clone_source_execution_id = NULL", &[])
         .await
 }
+
+/// Every `executions` row as migrations 0040 and 0041 leave a row written
+/// before them (#271): no captured pending source writes, no confirmation
+/// order on a copy, and no record of whether the row was written pending.
+pub async fn forget_copy_write_evidence(db: &impl Db) -> u64 {
+    Rows::All
+        .update(
+            db,
+            "clone_source_pending_writes = NULL, confirmed_through_id = NULL, \
+             inserted_pending = NULL",
+            &[],
+        )
+        .await
+}

@@ -705,21 +705,24 @@ impl Store {
     /// between `source`'s build and `copy`'s completion, so the copy may hold
     /// its rows instead (#271):
     ///
-    /// - one confirmed at an epoch from `source`'s through `copy`'s, both
-    ///   included, or at an unknown epoch;
-    /// - one pending when the copy confirmed (`clone_source_pending_writes`)
-    ///   that is still pending, or completed at an epoch no later than the
-    ///   copy's. It overlapped the build's confirmation, so an epoch before
-    ///   the build does not show it wrote first: a build submitted earlier
-    ///   can confirm after a later one overwrote the relation.
+    /// - one confirmed at an epoch between `source`'s and `copy`'s, both
+    ///   included, or at an unknown epoch, unless it was granted after the
+    ///   copy confirmed (a submit or registration with a greater id than
+    ///   `confirmed_through_id`). A recorded outcome is judged by its epoch
+    ///   whenever it arrives: it can describe an older write;
+    /// - one pending when the copy was registered, granted or confirmed
+    ///   (`clone_source_pending_writes`) that is still pending, or completed
+    ///   at an epoch no later than the copy's. It overlapped the copy, so an
+    ///   epoch before the build does not show it wrote first: a build
+    ///   submitted earlier can confirm after a later one overwrote the
+    ///   relation;
+    /// - on a copy recorded before those writes were captured, every write
+    ///   to the source still pending.
     ///
-    /// A write before the build that was not pending at the copy's
-    /// confirmation, one after the copy completed, or one submitted after
-    /// the copy confirmed is none. When the
-    /// epochs put the copy before its build, the window spans both, so a
-    /// write at either epoch still counts. Read whenever the
-    /// copy's build is relied on, so the answer does not depend on the
-    /// order in which the writes' records arrive.
+    /// When the epochs put the copy before its build, the window spans both,
+    /// so a write at either epoch still counts. Read whenever the copy's
+    /// build is relied on, so the answer does not depend on the order in
+    /// which the writes' confirmations arrive.
     ///
     /// A Warehouse whose client checks the source's evidence in the
     /// transaction that reads its rows (`Warehouse::copy_validates_source`:
@@ -743,9 +746,11 @@ impl Store {
              AND NULLIF(table_namespace, '') IS NOT DISTINCT FROM $5 \
              AND ((status = 'confirmed' \
                    AND (last_modified_epoch IS NULL \
-                        OR last_modified_epoch BETWEEN LEAST($6, $7) AND GREATEST($6, $7))) \
+                        OR last_modified_epoch BETWEEN LEAST($6, $7) AND GREATEST($6, $7)) \
+                   AND NOT (inserted_pending IS TRUE AND $9::bigint IS NOT NULL AND id > $9)) \
                   OR (id = ANY($8) AND (status = 'pending' OR last_modified_epoch IS NULL \
-                      OR last_modified_epoch <= GREATEST($6, $7)))))",
+                      OR last_modified_epoch <= GREATEST($6, $7))) \
+                  OR ($8::bigint[] IS NULL AND status = 'pending')))",
         )
         .bind(org_id)
         .bind(source.id)
@@ -760,6 +765,7 @@ impl Store {
         .bind(built)
         .bind(copied)
         .bind(&copy.clone_source_pending_writes)
+        .bind(copy.confirmed_through_id)
         .fetch_one(&self.pool)
         .await
     }

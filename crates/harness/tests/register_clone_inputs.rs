@@ -402,11 +402,12 @@ async fn a_copy_over_inputs_that_traded_places_rebuilds() {
 /// confirms first. The client reads B's warehouse epoch, earlier than A's
 /// confirmation, so the copy holds B's rows: with B's write pending, the
 /// copy has no known build and the post-copy submit of A's SQL rebuilds,
-/// also once B has confirmed. So does a copy whose source B overwrote
-/// between the grant and its confirmation.
+/// also once B has confirmed, whether B's confirmation arrives before or
+/// after the copy's. So does a copy whose source B overwrote between the
+/// grant and its confirmation.
 #[tokio::test]
 async fn a_copy_of_a_source_with_an_overlapping_write_has_no_known_build() {
-    for overlap_at_grant in [true, false] {
+    for (overlap_at_grant, b_confirms_first) in [(true, false), (true, true), (false, false)] {
         let server = start_server().await;
         let sc = Scenario::connect(&server).await.at(NOW);
         let prod_up = relation(PROD_SCHEMA, "UP");
@@ -448,8 +449,14 @@ async fn a_copy_of_a_source_with_an_overlapping_write_has_no_known_build() {
         if b.is_none() {
             b = Some(sc.execute_id(build("b")).await);
         }
+        let b = b.unwrap();
+        if b_confirms_first {
+            assert!(sc.confirm(&b, transient_at(b_epoch)).await);
+        }
         assert!(sc.confirm(&copy, transient_at(COPY_EPOCH)).await);
-        assert!(sc.confirm(&b.unwrap(), transient_at(b_epoch)).await);
+        if !b_confirms_first {
+            assert!(sc.confirm(&b, transient_at(b_epoch)).await);
+        }
 
         let dev_a = downstream(
             ExecutionType::Merge,
@@ -463,7 +470,7 @@ async fn a_copy_of_a_source_with_an_overlapping_write_has_no_known_build() {
         assert_eq!(
             sc.verdict(dev_a).await,
             "ready_to_execute",
-            "B pending at the grant: {overlap_at_grant}"
+            "B pending at the grant: {overlap_at_grant}, confirmed first: {b_confirms_first}"
         );
     }
 }
@@ -992,5 +999,113 @@ async fn reversed_copy_epochs_do_not_hide_a_source_conflict() {
             "skip_execution"
         };
         assert_eq!(sc.verdict(dev_a).await, expected, "contended: {contended}");
+    }
+}
+
+/// A copy recorded before its pending source writes were captured
+/// (migrations 0040, 0041): which writes were pending then is unknown, so
+/// every write to the source still pending counts against it, and dev
+/// rebuilds. Without one, the legacy copy is reused (the clean control).
+#[tokio::test]
+async fn a_copy_recorded_before_its_source_writes_were_captured() {
+    for contended in [true, false] {
+        let server = start_server().await;
+        let sc = Scenario::connect(&server).await.at(NOW);
+        let prod_up = relation(PROD_SCHEMA, "UP");
+        sc.build(upstream(PROD_SCHEMA, "UP"), PROD_UP_EPOCH).await;
+        let build = |marker: &str| {
+            downstream(
+                ExecutionType::Merge,
+                PROD_SCHEMA,
+                "SM",
+                &prod_up,
+                PROD_UP_EPOCH,
+                None,
+            )
+            .sql(&format!(
+                "select id, v, '{marker}' as m from CDO_DEMO_DB.prod_state_demo.up"
+            ))
+        };
+        sc.build_with(build("a"), transient_at(PROD_DN_EPOCH)).await;
+        let copy = register(&sc, ExecutionType::Merge, "SM", "SM", PROD_DN_EPOCH).await;
+        if contended {
+            sc.execute_id(build("b")).await;
+        }
+        assert!(sc.confirm(&copy, transient_at(COPY_EPOCH)).await);
+        assert!(legacy::forget_copy_write_evidence(&server).await > 0);
+        let dev_a = downstream(
+            ExecutionType::Merge,
+            DEV_SCHEMA,
+            "SM",
+            &prod_up,
+            PROD_UP_EPOCH,
+            Some(COPY_EPOCH),
+        )
+        .sql("select id, v, 'a' as m from CDO_DEMO_DB.prod_state_demo.up");
+        let expected = if contended {
+            "ready_to_execute"
+        } else {
+            "skip_execution"
+        };
+        assert_eq!(sc.verdict(dev_a).await, expected, "contended: {contended}");
+    }
+}
+
+/// A write to prod's relation granted after the copy confirmed cannot have
+/// supplied the copy's rows: dev reuses the copy while it is pending and
+/// after it reports the copy's epoch. The same epoch delivered by
+/// RecordExecutions, which can describe an older write, still counts.
+#[tokio::test]
+async fn a_source_write_granted_after_the_copy_confirmed_is_no_overlap() {
+    for recorded in [false, true] {
+        let server = start_server().await;
+        let sc = Scenario::connect(&server).await.at(NOW);
+        let prod_up = relation(PROD_SCHEMA, "UP");
+        sc.build(upstream(PROD_SCHEMA, "UP"), PROD_UP_EPOCH).await;
+        let build = |marker: &str| {
+            downstream(
+                ExecutionType::Merge,
+                PROD_SCHEMA,
+                "SM",
+                &prod_up,
+                PROD_UP_EPOCH,
+                None,
+            )
+            .sql(&format!(
+                "select id, v, '{marker}' as m from CDO_DEMO_DB.prod_state_demo.up"
+            ))
+        };
+        sc.build_with(build("a"), transient_at(PROD_DN_EPOCH)).await;
+        let copy = register(&sc, ExecutionType::Merge, "SM", "SM", PROD_DN_EPOCH).await;
+        assert!(sc.confirm(&copy, transient_at(COPY_EPOCH)).await);
+        let dev_a = || {
+            downstream(
+                ExecutionType::Merge,
+                DEV_SCHEMA,
+                "SM",
+                &prod_up,
+                PROD_UP_EPOCH,
+                Some(COPY_EPOCH),
+            )
+            .sql("select id, v, 'a' as m from CDO_DEMO_DB.prod_state_demo.up")
+        };
+        if recorded {
+            assert_eq!(
+                sc.record([build("c").record(transient_at(COPY_EPOCH))])
+                    .await
+                    .expect("record"),
+                1
+            );
+            assert_eq!(sc.verdict(dev_a()).await, "ready_to_execute");
+            continue;
+        }
+        let later = sc.execute_id(build("c")).await;
+        assert_eq!(sc.verdict(dev_a()).await, "skip_execution", "while pending");
+        assert!(sc.confirm(&later, transient_at(COPY_EPOCH)).await);
+        assert_eq!(
+            sc.verdict(dev_a()).await,
+            "skip_execution",
+            "once confirmed"
+        );
     }
 }

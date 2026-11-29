@@ -152,9 +152,10 @@ first post-copy submit / after the rerun / Reference.
 1. Registration records the build the copy holds
    (`clone_source_execution_id`) when the request's source epoch is no
    later than that build's confirmation (or absent), unless a write to the
-   source pending at the copy's confirmation has not completed after the
-   copy, or one is confirmed at an epoch between the build's and the
-   copy's, whenever its record arrives (reviews of PR #279: an earlier
+   source pending at the copy's registration or confirmation has not
+   completed after the copy, or one not granted after the copy confirmed is
+   confirmed at an epoch between the build's and the copy's, whenever its
+   confirmation arrives (reviews of PR #279: an earlier
    build can confirm after a later one overwrote the relation, both can
    report one epoch, and a record can arrive after the copy confirms).
    DuckDB's transaction-validated copies keep their build. A copy whose own
@@ -186,7 +187,10 @@ it confirms, an overwritten copy as its own Reuse candidate and as a copy
 source, a late source record in both delivery orders, a pending
 destination write in both grant orders, a chain over a source with a
 pending writer, a source write after the copy in both delivery orders,
-reversed copy epochs, and a DuckDB transaction-validated copy.
+reversed copy epochs, a DuckDB transaction-validated copy, a source write
+pending at registration in both confirmation orders, a copy recorded
+before the upgrade (contended and clean) and a source write granted after
+the copy confirmed.
 
 ## Reproduce
 

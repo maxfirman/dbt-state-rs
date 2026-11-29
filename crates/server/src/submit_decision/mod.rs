@@ -1303,6 +1303,30 @@ async fn revalidate_copy_candidate(
     Ok(None)
 }
 
+/// Whether another write may have overwritten `source_table`, a copy
+/// source, since its current state was written (#271,
+/// [`Store::overlapping_write`]). Not on a Warehouse whose client checks the
+/// source in the transaction that reads it (`Warehouse::copy_validates_source`):
+/// it builds instead.
+async fn equivalent_relation_overwritten(
+    store: &Store,
+    org_id: &str,
+    req: &qc::SubmitEnrichedSqlRequest,
+    table_namespace: &str,
+    source_table: &str,
+) -> sqlx::Result<bool> {
+    if Warehouse::from_dialect(&req.dialect).copy_validates_source() {
+        return Ok(false);
+    }
+    let Some(current) = store
+        .current_target_state(org_id, source_table, Some(table_namespace), &req.dialect)
+        .await?
+    else {
+        return Ok(true);
+    };
+    store.overlapping_write(org_id, &current).await
+}
+
 /// Whether another write to `copy`'s own Target relation may have come
 /// after it, so the relation may not hold the copy's rows (#271): one
 /// pending, whenever it was submitted (no request id shows it was
@@ -1529,16 +1553,6 @@ async fn result_copy_fallback(
             let Some(source) = source else {
                 break;
             };
-            // A source whose relation another write may have overwritten
-            // since it was written holds unknown rows: one pending, or one
-            // confirmed at its epoch or later (#271). A client that checks
-            // the source in the transaction that reads it falls back to a
-            // build instead (`Warehouse::copy_validates_source`).
-            if !Warehouse::from_dialect(&req.dialect).copy_validates_source()
-                && store.overlapping_write(org_id, &source).await?
-            {
-                continue;
-            }
             // A copy is judged by the build it holds; one whose build cannot
             // be established is passed over.
             let Some(held) = store.held_build(org_id, source.clone()).await? else {
@@ -1552,7 +1566,24 @@ async fn result_copy_fallback(
             (equivalent, judged, RecordedSource::HeldInputs(inputs))
         };
         let source_table = equivalent.source_table.clone();
+        // Databricks keeps its own checked publication of the source.
+        let overwritable = !requires_checked_source
+            && equivalent_relation_overwritten(
+                store,
+                org_id,
+                req,
+                lookup.table_namespace,
+                &equivalent.source_table,
+            )
+            .await?;
         let plan = result_copy::plan_submit(req, equivalent);
+        // A source whose relation another write may have overwritten since
+        // it was written holds unknown rows: one pending, or one confirmed
+        // at its epoch or later (#271). It is not copied from; an outcome
+        // that only reports it as the equivalent still does.
+        if overwritable && matches!(plan, SubmitCopyPlan::Copy(_)) {
+            continue;
+        }
         // Databricks can try an older source when planning yields no copy.
         // Snowflake and DuckDB use the first qualified source's plan.
         if requires_checked_source && !matches!(plan, SubmitCopyPlan::Copy(_)) {
