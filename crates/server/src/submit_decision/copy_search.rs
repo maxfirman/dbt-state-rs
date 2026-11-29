@@ -69,6 +69,7 @@ pub(super) fn offer(
     let upstreams: Vec<InputTable> = aligned.iter().map(|a| a.as_recorded.clone()).collect();
     let judged = ExecutionRow {
         input_tables: held.input_tables.clone(),
+        inputs_read_seq: held.inputs_read_seq,
         ..candidate
     };
     match judge_equivalent(evidence, freshness, &upstreams, judged, &held.target_table) {

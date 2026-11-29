@@ -392,6 +392,7 @@ pub(crate) fn adopt_current_inputs(anchor: &mut ExecutionRow, current: &[InputTa
                 },
                 producer: Producer::Unrecorded,
                 read_copy: None,
+                written_seq: None,
             })
             .collect();
     }

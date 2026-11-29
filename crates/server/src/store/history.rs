@@ -24,23 +24,18 @@ pub(crate) struct QueryDiagnosticReference {
 }
 
 // The order of a relation's confirmed writes, latest first, over
-// `executions` rows (pending rows are filtered out first). A write the
-// server knows came later comes first: one granted after another had
-// finished (#271, the write order of migration 0040) wrote last, whatever
-// epoch it reports. A recorded outcome has no grant, so it is never known
-// to have come later. The epochs order every other pair: physical
-// completion order, independent of confirmation delivery order. A
-// confirmed legacy row without an epoch is deliberately a permanent cold
-// miss: neither a late confirmation nor historical Record delivery can prove
-// that it replaced the unknown result.
-const PHYSICAL_ORDER: &str = "EXISTS (SELECT 1 FROM executions later \
-    WHERE later.org_id = executions.org_id \
-      AND later.warehouse_family = executions.warehouse_family \
-      AND NULLIF(later.table_namespace, '') IS NOT DISTINCT FROM NULLIF(executions.table_namespace, '') \
-      AND later.physical_target_key = executions.physical_target_key \
-      AND later.status = 'confirmed' AND later.inserted_pending \
-      AND later.granted_seq > executions.confirmed_seq), \
-    last_modified_epoch DESC NULLS FIRST, confirmed_at DESC NULLS LAST, id DESC";
+// `executions` rows (pending rows are filtered out first): by `order_epoch`
+// (migration 0040, #271), the reported epoch raised above that of every
+// write that had finished before this one was granted, so a write the
+// server knows came later orders above every one it followed, whatever
+// epoch it reports. Equal order epochs go to the later confirmation. Writes that
+// overlapped, and recorded outcomes, which have no grant, keep the order of
+// their reported epochs: physical completion order, independent of
+// confirmation delivery order. A confirmed row without an epoch is
+// deliberately a permanent cold miss: neither a late confirmation nor
+// historical Record delivery can prove that it replaced the unknown result.
+const PHYSICAL_ORDER: &str = "order_epoch DESC NULLS FIRST, confirmed_seq DESC NULLS LAST, \
+    confirmed_at DESC NULLS LAST, id DESC";
 
 /// The physical warehouse family a dialect's history is scoped by; matches the
 /// generated `executions.warehouse_family` column.
@@ -725,6 +720,41 @@ impl Store {
         .await
     }
 
+    /// Whether a copy into `row`'s Target relation overlapped `row`'s write,
+    /// so the relation may hold the copy's rows although `row` is its
+    /// current state (#271): a confirmed copy whose order with `row` the
+    /// server's write order does not establish (neither finished before the
+    /// other was granted; a recorded `row` has no grant, so only a copy
+    /// granted after it was recorded follows it).
+    pub(crate) async fn overlapping_copy(
+        &self,
+        org_id: &str,
+        row: &ExecutionRow,
+    ) -> sqlx::Result<bool> {
+        sqlx::query_scalar(
+            r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM executions r
+                JOIN executions c
+                  ON c.org_id = r.org_id
+                 AND c.warehouse_family = r.warehouse_family
+                 AND NULLIF(c.table_namespace, '') IS NOT DISTINCT FROM NULLIF(r.table_namespace, '')
+                 AND c.physical_target_key = r.physical_target_key
+                 AND c.id <> r.id
+                WHERE r.org_id = $1 AND r.id = $2
+                  AND c.status = 'confirmed' AND c.clone_source_table IS NOT NULL
+                  AND NOT (r.inserted_pending AND c.confirmed_seq < r.granted_seq)
+                  AND NOT (c.inserted_pending AND r.confirmed_seq < c.granted_seq)
+            )
+            "#,
+        )
+        .bind(org_id)
+        .bind(row.id)
+        .fetch_one(&self.pool)
+        .await
+    }
+
     /// Whether another write W to `source`'s Target relation may have come
     /// between `source`'s write and `copy`'s read of it, so the copy may hold
     /// W's rows instead (#271). The server's write order rules W out when it
@@ -777,8 +807,10 @@ impl Store {
                     -- Confirmed (or recorded) before the build was granted.
                     OR (a.inserted_pending AND w.status = 'confirmed'
                         AND w.confirmed_seq < a.granted_seq)
-                    -- Completed after the copy.
+                    -- Completed after the copy: by its epoch, unless the
+                    -- server knows it finished before the copy was granted.
                     OR (w.status = 'confirmed'
+                        AND NOT (c.inserted_pending AND w.confirmed_seq < c.granted_seq)
                         AND w.last_modified_epoch > GREATEST(a.last_modified_epoch, c.last_modified_epoch))
                     -- A recorded outcome, or a recorded build: the epochs,
                     -- unless W was granted after the build finished.

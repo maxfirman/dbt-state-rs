@@ -200,8 +200,13 @@ Do not weaken these without new evidence.
   current state is the write the server knows came last (granted after
   another had finished), even when it reports an earlier epoch: own reuse,
   upstream producers, copy sources and RegisterClone sources follow it
-  (ADR 0007 "Physical completion ordering", amended by #271). Epochs order
-  only overlapping writes and recorded outcomes.
+  (ADR 0007 "Physical completion ordering", amended by #271), and so do
+  the Databricks direct-copy grant and confirmation. Epochs order only
+  overlapping writes and recorded outcomes. An upstream rebuilt after a
+  build read it is drift whatever epoch it reports; an ordinary build that
+  overlapped a copy into its relation is not reused. Explain re-derives
+  freshness from epochs alone: such an order-only drift rebuild renders no
+  tree (open).
   DuckDB is exempt: its client validates the source in the copy's
   transaction. A copy whose own relation has another write pending or at
   its epoch or later is not reused, copied from, or read as its build, and

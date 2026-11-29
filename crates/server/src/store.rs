@@ -26,6 +26,12 @@ pub struct InputTable {
     /// every other input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_copy: Option<String>,
+    /// When the input's current ordinary build was granted, in its
+    /// organization's write order (#271): a build that had confirmed before
+    /// then read rows that build since replaced, whatever epoch the input
+    /// reports. Set by the submit decision, never stored.
+    #[serde(skip)]
+    pub written_seq: Option<i64>,
 }
 
 impl InputTable {
@@ -43,6 +49,7 @@ impl InputTable {
             last_modified_epoch: epoch,
             producer: Producer::Unrecorded,
             read_copy: None,
+            written_seq: None,
         }
     }
 }
@@ -209,6 +216,19 @@ pub struct ExecutionRow {
     /// it was made from. A data test reads the copy, while unchanged since
     /// the copy, as that build (`data_test_history`).
     pub clone_source_execution_id: Option<i64>,
+    /// Migration 0040: granted pending (`Some(true)`) or recorded already
+    /// confirmed (`Some(false)`), and when the server learned of its grant
+    /// and confirmation in its organization's write order (#271).
+    pub inserted_pending: Option<bool>,
+    pub granted_seq: Option<i64>,
+    pub confirmed_seq: Option<i64>,
+    /// Migration 0040: the epoch the relation's writes are ordered by
+    /// (`store::history::PHYSICAL_ORDER`), at least the reported one.
+    pub order_epoch: Option<i64>,
+    /// When the build whose inputs this row is judged by had read them, in
+    /// the write order (#271): its own confirmation, or for a copy the
+    /// confirmation of the build it holds. Not a column.
+    pub inputs_read_seq: Option<i64>,
     /// A Snowflake data test's versioned history key (#200); `None` on every
     /// other row and on data tests recorded before the key, which never match.
     pub data_test_key: Option<String>,
@@ -288,6 +308,7 @@ impl ExecutionRow {
         execution_runtime_ms, execution_results, input_tables, status, request_id, \
         clone_source_table, clone_source_inputs, display_submitted_at_ms, direct_copy_provenance, submit_copy_provenance, analyzed_copy_proof, producer_revision, \
         clone_source_execution_id, data_test_key, node_binding_hash, \
+        inserted_pending, granted_seq, confirmed_seq, order_epoch, \
         (extract(epoch from confirmed_at) * 1000)::bigint AS confirmed_at_ms";
 
     /// Decode the stored encodings of the recorded inputs (JSONB) and cached
@@ -375,6 +396,11 @@ impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for ExecutionRow {
                 .try_get::<Option<serde_json::Value>, _>("clone_source_inputs")?
                 .and_then(|v| serde_json::from_value(v).ok()),
             clone_source_execution_id: row.try_get("clone_source_execution_id")?,
+            inserted_pending: row.try_get("inserted_pending")?,
+            granted_seq: row.try_get("granted_seq")?,
+            confirmed_seq: row.try_get("confirmed_seq")?,
+            order_epoch: row.try_get("order_epoch")?,
+            inputs_read_seq: row.try_get("confirmed_seq")?,
             data_test_key: row.try_get("data_test_key")?,
             confirmed_at_ms: row.try_get("confirmed_at_ms")?,
             display_submitted_at_ms: row.try_get("display_submitted_at_ms")?,
@@ -599,12 +625,16 @@ impl Store {
                 execution_runtime_ms, execution_results, confirmed_at, clone_source_inputs,
                 node_profile_name, node_project_name, node_target_name, display_submitted_at_ms, node_macros_hash, direct_copy_provenance, submit_copy_provenance, analyzed_copy_proof, producer_revision,
                 data_test_key, clone_source_execution_id, principal_id, node_binding_hash,
-                fallback_input_tables, inserted_pending, granted_seq, confirmed_seq
+                fallback_input_tables, inserted_pending, granted_seq, confirmed_seq,
+                order_epoch
             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,
                       $21,$22,$23,$24,CASE WHEN $25 THEN now() END,$26,$27,$28,$29,$30,$31,$32,$33,$34,
                       $35,$36,$37,$38,$39,$40, NOT $25,
                       (SELECT seq FROM next_write),
-                      CASE WHEN $25 THEN (SELECT seq FROM next_write) END)
+                      CASE WHEN $25 THEN (SELECT seq FROM next_write) END,
+                      -- A recorded outcome: no grant, so nothing is known to
+                      -- precede it.
+                      CASE WHEN $25 THEN $21::bigint END)
             "#,
         )
         .bind(&e.org_id)
@@ -736,7 +766,9 @@ impl Store {
                       AND NULLIF(source.table_namespace, '') IS NOT DISTINCT FROM NULLIF(pending_copy.table_namespace, '')
                       AND to_jsonb(source.physical_target_key) = proof.body->'source_physical_key'
                       AND source.status = 'confirmed'
-                    ORDER BY source.last_modified_epoch DESC NULLS FIRST,
+                    -- The relation's physical order (`PHYSICAL_ORDER`, #271).
+                    ORDER BY source.order_epoch DESC NULLS FIRST,
+                             source.confirmed_seq DESC NULLS LAST,
                              source.confirmed_at DESC NULLS LAST, source.id DESC
                     LIMIT 1
                 ) current_source ON TRUE
@@ -774,6 +806,19 @@ impl Store {
                 clone_source_execution_id = CASE WHEN $7 THEN NULL ELSE clone_source_execution_id END,
                 -- When this confirmation was learned (#271, migration 0040).
                 confirmed_seq = (SELECT seq FROM next_write),
+                -- Ordered strictly after every write of the relation that had
+                -- finished before this one was granted.
+                order_epoch = CASE WHEN $3::bigint IS NULL THEN NULL ELSE GREATEST($3::bigint, 1 + (
+                    SELECT before.order_epoch FROM executions before
+                    WHERE before.org_id = executions.org_id
+                      AND before.warehouse_family = executions.warehouse_family
+                      AND before.physical_target_key = executions.physical_target_key
+                      AND NULLIF(before.table_namespace, '') IS NOT DISTINCT FROM NULLIF(executions.table_namespace, '')
+                      AND before.status = 'confirmed'
+                      AND before.order_epoch IS NOT NULL
+                      AND before.confirmed_seq < executions.granted_seq
+                    ORDER BY before.order_epoch DESC NULLS FIRST
+                    LIMIT 1)) END,
                 -- A registered Databricks copy must still refer to the same
                 -- current physical source at publication. A raced source write
                 -- invalidates adoption evidence, without inventing a hosted

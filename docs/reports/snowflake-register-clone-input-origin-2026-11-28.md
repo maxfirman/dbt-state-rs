@@ -195,7 +195,11 @@ an earlier epoch over a copy and over a copy source, an outcome recorded
 before the build was granted, a write granted after a submitted or recorded
 build, a copy over an earlier-reported dev build (MERGE and snapshot), a
 replaced upstream producer, a copy registered after a later write with an
-earlier epoch, and an unknown confirmation taking no write order.
+earlier epoch, an unknown confirmation taking no write order, a dev build
+overlapping a copy (both confirmation orders), a late report against a
+known later write, a same-SQL upstream rebuild after the read, superseded
+builds keeping their order, and a Databricks source replaced at a lower
+epoch.
 
 ## Reproduce
 

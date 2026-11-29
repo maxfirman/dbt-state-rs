@@ -176,15 +176,28 @@ confirmation receipt and insertion order break equal-epoch ties. Select the
 current row before identity and eligibility. This definition is shared by own
 Target relation history, current upstream producers and current copy sources.
 
-> **Amended by #271:** a write the server knows came later is current
-> first, whatever epoch it reports: one granted after another had finished
-> (confirmed, or recorded by RecordExecutions) wrote last. The order is the
-> organization's write counter (`write_order`, `granted_seq`,
-> `confirmed_seq`, migration 0040). A recorded outcome has no grant, so it
-> is never known to have come later. The epochs still order every other
-> pair: writes that overlapped, and recorded outcomes. Own Target relation
-> history, upstream producers, copy sources and RegisterClone sources all
-> read this one order (`store::history::PHYSICAL_ORDER`).
+> **Amended by #271:** a relation's writes are ordered by `order_epoch`
+> (migration 0040): the reported epoch, raised above that of every write of
+> the relation that had finished (confirmed, or recorded by
+> RecordExecutions) before this one was granted, in the organization's
+> write counter (`write_order`, `granted_seq`, `confirmed_seq`). So a write
+> the server knows came later orders above every one it followed, whatever
+> epoch it reports, and each superseded write keeps its rank. A recorded
+> outcome has no grant, so its order epoch is its reported one: its late
+> arrival never places its write after one the server knows came later.
+> Writes that overlapped keep the order of their reported epochs. Own
+> Target relation history, upstream producers, copy sources and the
+> RegisterClone and Databricks direct-copy sources, at grant and at
+> confirmation, all read this one order (`store::history::PHYSICAL_ORDER`).
+>
+> Two consequences. An ordinary build whose write overlapped a copy into
+> its relation (neither finished before the other was granted) is current
+> by its epoch, but the relation may hold the copy's rows, so it is refused
+> at Reuse qualification (`Store::overlapping_copy`). And an upstream whose
+> current build was granted after the reuse candidate's build had read it
+> changed since, whatever epoch it reports: that is upstream drift
+> (`InputTable::written_seq` against `ExecutionRow::inputs_read_seq`, for a
+> copy the build it holds), still subject to Lag tolerance.
 Logical UID histories and immutable copy ancestry at a child's submit time
 retain their separate ordering semantics.
 
@@ -644,7 +657,8 @@ from. As the Reuse candidate it is judged as that build
     after the copy's client had read;
   - W confirmed, or was recorded, before the build was granted, so it had
     finished writing;
-  - W completed at an epoch after the copy's.
+  - W completed at an epoch after the copy's, unless the write order shows
+    it finished before the copy was granted.
 
   A pending W counts unless granted after the copy confirmed, whichever
   confirmation arrives first. A recorded outcome (RecordExecutions,

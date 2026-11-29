@@ -1108,3 +1108,40 @@ async fn a_duckdb_seed_is_reloaded_not_copied() {
     let outcome = submit_values(store, duck("dev")).await;
     expect_load(outcome, "duckdb");
 }
+
+/// Sequential builds of one relation: MERGE at epoch 300, MERGE at 200,
+/// then FULL at 250. Each was granted after the previous one finished, so
+/// they wrote in that order: the latest MERGE is the one at 200. A MERGE
+/// submit reporting the relation at 250 is judged against it, not the first
+/// MERGE: its own logic changed nothing, but the relation was modified
+/// after it (the FULL build), and it is the execution type change's
+/// anchor.
+#[tokio::test]
+async fn superseded_builds_keep_their_write_order() {
+    let db = TestDatabase::new("submit_decision").await;
+    let state = db.state(false).await;
+    let store = &state.store;
+    let merge = environment_model("prod").execution_type(qc::ModelExecutionType::Merge);
+    let build = |req: qc::SubmitEnrichedSqlRequest, epoch: i64| async move {
+        let SubmitOutcome::Execute { ids, .. } = submit_sql(store, req).await else {
+            panic!("expected a build");
+        };
+        confirm(store, &ids, epoch).await;
+        ids.request_id
+    };
+    build(merge.clone().build(), 300).await;
+    // Rebuilt after a modification of its table, reporting an earlier
+    // epoch than the first MERGE.
+    let latest_merge = build(merge.clone().own_epoch(Some(301)).build(), 200).await;
+    build(environment_model("prod").own_epoch(Some(200)).build(), 250).await;
+    let outcome = submit_sql(store, merge.own_epoch(Some(250)).build()).await;
+    let anchor = outcome.matched_execution().expect("an anchor");
+    assert_eq!(anchor.request_id, latest_merge, "the latest MERGE");
+    assert_eq!(
+        (
+            outcome.record().skip_rejection_reason,
+            outcome.record().clone_rejection_reason
+        ),
+        (Some(6), Some(6))
+    );
+}

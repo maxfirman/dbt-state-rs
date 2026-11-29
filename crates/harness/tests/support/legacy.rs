@@ -139,13 +139,14 @@ pub async fn replace_with_frozen_execution(db: &impl Db, row: &FrozenExecution<'
 /// Append a frozen pre-upgrade row without deleting correlated pending work.
 /// Used to characterize old unknown-epoch history through later public calls.
 pub async fn append_frozen_execution(db: &impl Db, row: &FrozenExecution<'_>) {
-    sqlx::query(
+    let id: i64 = sqlx::query_scalar(
         "INSERT INTO executions \
          (org_id, target_table, execution_type, dialect, status, request_id, \
           node_sql_hash, node_template_hash, node_namespace_logic_hash, \
           clone_source_table, table_namespace, last_modified_epoch, confirmed_at) \
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12, \
-                 CASE WHEN $5 = 'confirmed' THEN now() ELSE NULL END)",
+                 CASE WHEN $5 = 'confirmed' THEN now() ELSE NULL END) \
+         RETURNING id",
     )
     .bind(row.org_id)
     .bind(row.target_table)
@@ -159,9 +160,32 @@ pub async fn append_frozen_execution(db: &impl Db, row: &FrozenExecution<'_>) {
     .bind(row.clone_source_table)
     .bind(row.table_namespace)
     .bind(row.last_modified_epoch)
-    .execute(db.pool())
+    .fetch_one(db.pool())
     .await
     .expect("insert frozen execution");
+    backfill_write_order(db, id).await;
+}
+
+/// What migration 0040 does to a row written before it (#271): the row has
+/// no grant, so it is kept like a recorded outcome, ordered by its reported
+/// epoch and, when confirmed, recorded now.
+async fn backfill_write_order(db: &impl Db, id: i64) {
+    sqlx::query(
+        "WITH next_write AS ( \
+             INSERT INTO write_order (org_id, seq) \
+             SELECT org_id, 1 FROM executions WHERE id = $1 AND status = 'confirmed' \
+             ON CONFLICT (org_id) DO UPDATE SET seq = write_order.seq + 1 \
+             RETURNING seq) \
+         UPDATE executions SET inserted_pending = false, \
+             granted_seq = (SELECT seq FROM next_write), \
+             confirmed_seq = (SELECT seq FROM next_write), \
+             order_epoch = CASE WHEN status = 'confirmed' THEN last_modified_epoch END \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .execute(db.pool())
+    .await
+    .expect("backfill write order");
 }
 
 /// A node's comparison state as the hosted service recorded it.
@@ -318,6 +342,9 @@ pub async fn import_complete_execution(db: &impl Db, row: &serde_json::Value) ->
         serde_json::Value::Object(expected),
         "historical semantic fields preserved"
     );
+    if !object.contains_key("order_epoch") {
+        backfill_write_order(db, new_id).await;
+    }
     (old_id, new_id)
 }
 

@@ -1139,6 +1139,20 @@ pub(crate) fn upstream_freshness<'a>(
             (Some(cur), Some(rec), false) if current.read_copy.is_some() && cur < rec => {
                 (true, true)
             }
+            // The server knows the input's current build was granted after
+            // the build read it (#271): its rows changed, whatever epoch it
+            // reports.
+            (Some(_), Some(_), false)
+                if matches!(
+                    first_recorded.map(|t| &t.producer),
+                    Some(Producer::Build(_))
+                ) && current
+                    .written_seq
+                    .zip(prev.inputs_read_seq)
+                    .is_some_and(|(w, r)| w > r) =>
+            {
+                (true, false)
+            }
             (Some(cur), Some(rec), false) => (cur > rec, false),
             _ => (true, true),
         };

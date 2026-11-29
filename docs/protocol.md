@@ -1372,8 +1372,12 @@ Lifecycle:
   pinned by `clone_chain_provenance.rs::registerclone_source_age_chain_exact_replay`).
 - A relation's current state is the write the server knows came last: one
   granted after another had finished wrote last even when it reports an
-  earlier epoch. The epochs order only writes that overlapped, and
-  RecordExecutions outcomes, which have no grant (#271,
+  earlier epoch, and superseded writes keep that order. The epochs order
+  only writes that overlapped, and RecordExecutions outcomes, which have no
+  grant, so a late report never places its write after a known later one.
+  An upstream rebuilt after a build read it is upstream drift for that
+  build whatever epoch it reports, and an ordinary build whose write
+  overlapped a copy into its relation is not reused (#271,
   [ADR 0007](adr/0007-lag-tolerance-and-upstream-producers.md#physical-completion-ordering-and-unknown-epochs)).
   Reuse of the relation's own build, its upstream producer for a consumer,
   and the build a copy of it holds all follow this order.

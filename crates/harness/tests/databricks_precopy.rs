@@ -534,9 +534,14 @@ async fn adoption_uses_source_input_epoch_even_when_input_changed_before_copy() 
     }
 }
 
+/// A replacement of the source between registration and confirmation
+/// cannot be adopted, unconfirmed, or confirmed at an epoch above or below
+/// the registered build's: the server granted it after the registered build
+/// finished, so it wrote last whatever epoch it reports (#271). Grant and
+/// confirmation select the current source by the one physical order.
 #[tokio::test]
 async fn source_replacement_between_registration_and_confirmation_cannot_be_adopted() {
-    for publish_source in [false, true] {
+    for (publish_source, epoch_shift) in [(false, 1), (true, 1), (true, -100)] {
         let rows = entries();
         let server = support::start_server().await;
         let sc = Scenario::connect(&server)
@@ -557,8 +562,9 @@ async fn source_replacement_between_registration_and_confirmation_cannot_be_adop
         let mut source_confirm: qc::ConfirmExecutionRequest =
             serde_json::from_value(rows[1].request.clone()).unwrap();
         source_confirm.request_id = source_id;
-        source_confirm.last_modified_epoch =
-            source_confirm.last_modified_epoch.map(|epoch| epoch + 1);
+        source_confirm.last_modified_epoch = source_confirm
+            .last_modified_epoch
+            .map(|epoch| epoch + epoch_shift);
         if publish_source {
             assert!(sc.try_confirm(source_confirm).await.unwrap().success);
         }

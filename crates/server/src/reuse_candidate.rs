@@ -981,6 +981,7 @@ mod tests {
             last_modified_epoch: epoch,
             producer,
             read_copy: None,
+            written_seq: None,
         };
         let source = |epoch| input(UPSTREAM, Some(epoch), Producer::NoBuild);
         let prev = |recorded: Vec<InputTable>| ExecutionRow {

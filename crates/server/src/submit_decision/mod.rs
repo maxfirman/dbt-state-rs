@@ -919,7 +919,18 @@ pub(crate) async fn resolve_producers(
         .iter_mut()
         .filter(|t| t.name != target)
     {
-        input.producer = Producer::of(builds.get(&input.name), input.last_modified_epoch);
+        let build = builds.get(&input.name);
+        input.producer = Producer::of(build, input.last_modified_epoch);
+        // When its current build was granted, in the write order (#271): a
+        // build that read the input before then read other rows, whatever
+        // epoch the input now reports.
+        input.written_seq = build
+            .filter(|b| {
+                matches!(input.producer, Producer::Build(_))
+                    && b.inserted_pending == Some(true)
+                    && b.clone_source_table.is_none()
+            })
+            .and_then(|b| b.granted_seq);
     }
     evidence.inputs_without_state = names
         .into_iter()
@@ -1268,6 +1279,16 @@ async fn revalidate_copy_candidate(
     let Some(candidate) = selection.candidate.as_ref() else {
         return Ok(None);
     };
+    // An ordinary build whose write overlapped a copy into its Target
+    // relation (neither finished before the other was granted) is current
+    // by its epoch, but the relation may hold the copy's rows (#271).
+    if candidate.clone_source_table.is_none()
+        && Warehouse::from_dialect(&req.dialect) != Warehouse::Databricks
+        && store.overlapping_copy(org_id, candidate).await?
+    {
+        selection.refuse_unproven_copy();
+        return Ok(None);
+    }
     if crate::copy_lifecycle::registered_without_inputs(candidate) {
         return judge_registered_copy(store, org_id, req, evidence, selection)
             .await
@@ -1280,25 +1301,27 @@ async fn revalidate_copy_candidate(
         return Ok(None);
     }
     let reads = crate::stand_in::input_reads(store, evidence).await?;
-    let overwritten = copy_overwritten(store, org_id, candidate).await?;
-    let proven = !overwritten
-        && store
-            .held_build(org_id, candidate.clone())
-            .await?
-            .is_some_and(|held| {
-                copy_search::reads_as_recorded(
-                    req,
-                    evidence,
-                    &reads,
-                    &held,
-                    copy_search::Bindings::OfEveryKind,
-                )
-                .is_some_and(|aligned| {
-                    copy_search::records_held_inputs(evidence, candidate, &held, &aligned)
-                })
-            });
-    if !proven {
-        selection.refuse_unproven_copy();
+    let held = if copy_overwritten(store, org_id, candidate).await? {
+        None
+    } else {
+        store.held_build(org_id, candidate.clone()).await?
+    };
+    let proven = held.filter(|held| {
+        copy_search::reads_as_recorded(
+            req,
+            evidence,
+            &reads,
+            held,
+            copy_search::Bindings::OfEveryKind,
+        )
+        .is_some_and(|aligned| {
+            copy_search::records_held_inputs(evidence, candidate, held, &aligned)
+        })
+    });
+    match (proven, selection.candidate.as_mut()) {
+        // Judged as the build it holds, which read its inputs (#271).
+        (Some(held), Some(copy)) => copy.inputs_read_seq = held.inputs_read_seq,
+        _ => selection.refuse_unproven_copy(),
     }
     Ok(None)
 }
@@ -1413,6 +1436,8 @@ async fn judge_registered_copy(
         .as_mut()
         .expect("a client-requested copy is the reuse candidate");
     copy.input_tables = inputs.clone();
+    // The build it holds read those inputs (#271).
+    copy.inputs_read_seq = held.as_ref().and_then(|held| held.inputs_read_seq);
     let judged = JudgedCopy {
         id: copy.id,
         inputs,
