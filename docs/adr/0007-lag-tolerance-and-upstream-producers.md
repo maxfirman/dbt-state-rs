@@ -196,16 +196,24 @@ Target relation history, current upstream producers and current copy sources.
 > unconfirmed, or whose write overlapped a confirmed one (neither finished
 > before the other was granted), is current by its epoch, but the relation
 > may hold the copy's rows, so it is refused at Reuse qualification
-> (`Store::overlapping_copy`), on every Warehouse. A data test has no
+> (`Store::overlapping_copy`), on every Warehouse, for seeds too, and is no
+> Databricks copy source at grant or publication. A data test has no
 > Target relation and is not checked. And each input is recorded with the
-> build whose rows it held when the submit read it (`InputTable::build`:
-> the relation's current ordinary build, or for a copy the build it holds),
-> whenever the submit confirms. An input that holds another build now
-> changed since, whatever logic and epoch it reports: that is upstream
-> drift, still subject to Lag tolerance. A Stand-in stands for a recorded
-> read only as the build that read recorded, and a Databricks submit copy
-> source only over the builds its inputs held. An input recorded without
-> a build (before this amendment) is judged by its epoch.
+> execution whose rows it held when the submit read it (`InputTable::held`:
+> the relation's current ordinary build, or for a copy the build it holds,
+> or the copy itself when that build is unknown), whenever the submit
+> confirms; the rows are unknown while a copy into the relation may have
+> written after its current state. An input that holds other rows now, or
+> whose rows were or are unknown, changed since, whatever logic and epoch
+> it reports: that is upstream drift, still subject to Lag tolerance, and
+> its description is the stale one. A Stand-in stands for a recorded read
+> only as the build that read recorded, and a Databricks submit copy source
+> only over the rows its inputs held. A RecordExecutions read has no grant:
+> it is placed by its epoch among the relation's confirmed writes and the
+> batch's builds (the least epoch not earlier than the read), its producer
+> and rows taken from that one write; two writes at that epoch, or a write
+> no epoch places, leave the rows unknown. An input recorded without rows
+> (before this amendment) is judged by its epoch.
 Logical UID histories and immutable copy ancestry at a child's submit time
 retain their separate ordering semantics.
 

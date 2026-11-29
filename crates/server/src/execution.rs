@@ -11,7 +11,7 @@
 
 use crate::analyzed_workload::Purpose;
 use crate::query_cache as qc;
-use crate::store::{producer_identity, InputTable, Producer, Store};
+use crate::store::{producer_identity, HeldRows, InputTable, Producer, Store};
 use crate::warehouse::Warehouse;
 use dbt_state_auth::PrincipalId;
 use std::collections::HashMap;
@@ -126,6 +126,10 @@ pub(crate) struct ExecutionEvidence {
 /// confirmed (RecordExecutions). Only [`ExecutionEvidence`] builds one.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ExecutionWrite {
+    /// The row's `executions.id`, when allocated before the write
+    /// ([`Store::allocate_execution_ids`]): a recorded batch's consumers
+    /// name the batch's builds they read (#271). `None`: the next one.
+    pub(crate) id: Option<i64>,
     pub(crate) evidence: ExecutionEvidence,
     pub(crate) request_id: String,
     pub(crate) execution_decision_id: String,
@@ -308,6 +312,7 @@ impl ExecutionEvidence {
     /// minted `request_id`, finalized by its ConfirmExecution.
     pub(crate) fn pending(&self, request_id: &str, execution_decision_id: &str) -> ExecutionWrite {
         ExecutionWrite {
+            id: None,
             evidence: self.clone(),
             request_id: request_id.to_owned(),
             execution_decision_id: execution_decision_id.to_owned(),
@@ -320,6 +325,7 @@ impl ExecutionEvidence {
     /// no Submit, so its ids are minted here.
     pub(crate) fn confirmed(self, outcome: qc::ExecutionOutcome) -> ExecutionWrite {
         ExecutionWrite {
+            id: None,
             evidence: self,
             request_id: uuid::Uuid::now_v7().to_string(),
             execution_decision_id: uuid::Uuid::now_v7().to_string(),
@@ -447,24 +453,24 @@ pub(crate) async fn record_batch(
 
     // Producers are resolved against State history AND the batch itself: a
     // consumer recorded alongside the upstream build it read records that
-    // build, as the batch's builds are not yet in history (ADR 0007).
-    let built_in_batch = batch_builds(&batch);
-    for (mut evidence, outcome) in batch {
+    // build, as the batch's builds are not yet in history (ADR 0007). Each
+    // row's id is allocated first, so a consumer can name the batch's build
+    // it read (#271).
+    let ids = store
+        .allocate_execution_ids(batch.len())
+        .await
+        .map_err(RecordError::Store)?;
+    let built_in_batch = batch_builds(&batch, &ids);
+    for ((mut evidence, outcome), id) in batch.into_iter().zip(ids) {
         crate::submit_decision::resolve_producers(store, &mut evidence)
             .await
             .map_err(RecordError::Store)?;
-        let scope = BatchScope::of(&evidence);
-        let target = evidence.target_table.clone();
-        for input in evidence
-            .input_tables
-            .iter_mut()
-            .filter(|t| t.name != target)
-        {
-            if let Some(builds) = built_in_batch.get(&(input.name.clone(), scope.clone())) {
-                input.producer = batch_producer(builds, input.last_modified_epoch);
-            }
-        }
-        rows.push(evidence.confirmed(outcome));
+        resolve_recorded_reads(store, &mut evidence, &built_in_batch)
+            .await
+            .map_err(RecordError::Store)?;
+        let mut row = evidence.confirmed(outcome);
+        row.id = Some(id);
+        rows.push(row);
     }
 
     // Write the executions batch AND the selector/deferral node_states in a
@@ -543,17 +549,21 @@ impl BatchScope {
     }
 }
 
-/// A relation's builds in a batch: logic identity and build epoch, in record
-/// order.
-type BatchBuilds = Vec<(String, Option<i64>)>;
+/// A relation's builds in a batch: logic identity, build epoch and
+/// `executions.id`, in record order.
+type BatchBuilds = Vec<(String, Option<i64>, i64)>;
 
-/// Each relation built in a batch, by name and scope: the logic identity and
-/// build epoch of every record of it, in record order.
+/// Each relation built in a batch, by name and scope: the logic identity,
+/// build epoch and allocated id of every record of it, in record order.
 fn batch_builds(
     batch: &[(ExecutionEvidence, qc::ExecutionOutcome)],
+    ids: &[i64],
 ) -> HashMap<(String, BatchScope), BatchBuilds> {
     let mut builds: HashMap<_, Vec<_>> = HashMap::new();
-    for (e, outcome) in batch.iter().filter(|(e, _)| !e.target_table.is_empty()) {
+    for ((e, outcome), id) in batch.iter().zip(ids) {
+        if e.target_table.is_empty() {
+            continue;
+        }
         let Some(identity) = producer_identity(
             e.node_sql_hash.as_deref(),
             e.node_namespace_logic_hash.as_deref(),
@@ -565,28 +575,75 @@ fn batch_builds(
         builds
             .entry((e.target_table.clone(), BatchScope::of(e)))
             .or_default()
-            .push((identity, outcome.last_modified_epoch));
+            .push((identity, outcome.last_modified_epoch, *id));
     }
     builds
 }
 
-/// Which of a relation's builds in the batch produced the contents a consumer
-/// read at `read`: the earliest build not older than the read (the last
-/// record among equal epochs). None of them when the read is later than every
-/// build, or unknown: the contents were modified outside dbt, as a later
-/// submit would also conclude ([`Producer::of`]).
-fn batch_producer(builds: &[(String, Option<i64>)], read: Option<i64>) -> Producer {
-    let Some(read) = read else {
-        return Producer::NoBuild;
-    };
-    builds
-        .iter()
-        .rev()
-        .filter_map(|(identity, built)| built.filter(|b| *b >= read).map(|b| (b, identity)))
-        .min_by_key(|(built, _)| *built)
-        .map_or(Producer::NoBuild, |(_, identity)| {
-            Producer::Build(identity.clone())
-        })
+/// Which write each input of a recorded execution read (#271, ADR 0007). A
+/// record has no grant, and may arrive after later writes of its inputs,
+/// so its read is placed by its epoch alone, among the relation's
+/// confirmed writes in State history and the batch's builds: the write with
+/// the least epoch not earlier than the read. Its producer and the rows it
+/// held both come from that one write. Two writes at that epoch, or a
+/// write of the relation no epoch places (pending, or confirmed without
+/// one), leave the rows read unknown; a producer then needs every such
+/// write to share its logic. A read later than every write, or at an
+/// unknown epoch, read no recorded build, as a later submit would also
+/// conclude ([`Producer::of`]).
+async fn resolve_recorded_reads(
+    store: &Store,
+    evidence: &mut ExecutionEvidence,
+    batch: &HashMap<(String, BatchScope), BatchBuilds>,
+) -> sqlx::Result<()> {
+    let scope = BatchScope::of(evidence);
+    let target = evidence.target_table.clone();
+    let org_id = evidence.org_id.clone();
+    let namespace = non_blank_namespace(evidence.table_namespace.as_deref()).map(str::to_owned);
+    let dialect = evidence.dialect.clone();
+    for input in evidence
+        .input_tables
+        .iter_mut()
+        .filter(|t| t.name != target)
+    {
+        input.producer = Producer::NoBuild;
+        input.held = HeldRows::Unrecorded;
+        let Some(read) = input.last_modified_epoch else {
+            continue;
+        };
+        let (history, unplaced) = store
+            .writes_read_at(&org_id, &input.name, namespace.as_deref(), &dialect, read)
+            .await?;
+        let mut writes: Vec<(i64, String, HeldRows)> = Vec::new();
+        for write in &history {
+            let held = crate::submit_decision::held_by(store, &org_id, write).await?;
+            if let Some(built) = write.last_modified_epoch {
+                writes.push((built, write.producer_identity(), held));
+            }
+        }
+        for (identity, built, id) in batch
+            .get(&(input.name.clone(), scope.clone()))
+            .into_iter()
+            .flatten()
+        {
+            if let Some(built) = built.filter(|built| *built >= read) {
+                writes.push((built, identity.clone(), HeldRows::Of(*id)));
+            }
+        }
+        let Some(least) = writes.iter().map(|(built, _, _)| *built).min() else {
+            continue;
+        };
+        writes.retain(|(built, _, _)| *built == least);
+        let identity = writes[0].1.clone();
+        if writes.iter().all(|(_, logic, _)| *logic == identity) {
+            input.producer = Producer::Build(identity);
+            input.held = match writes.as_slice() {
+                [(_, _, held)] if !unplaced => *held,
+                _ => HeldRows::Unknown,
+            };
+        }
+    }
+    Ok(())
 }
 
 /// Convert a `SubmitEnrichedSqlRequest` into the `SqlExecution` the fingerprint

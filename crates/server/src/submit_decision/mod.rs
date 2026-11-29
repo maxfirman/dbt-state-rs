@@ -37,7 +37,8 @@ pub use crate::result_copy::ResultCopy;
 use crate::result_copy::{self, CloneEquivalent, EquivalentLookup, SeedCopyTarget, SubmitCopyPlan};
 use crate::reuse_candidate::{self, Selection};
 use crate::store::{
-    CopyCandidate, CopyCandidateQuery, ExecutionRow, Producer, SeedCopyCandidateQuery, Store,
+    CopyCandidate, CopyCandidateQuery, ExecutionRow, HeldRows, Producer, SeedCopyCandidateQuery,
+    Store,
 };
 use crate::warehouse::Warehouse;
 use dbt_state_auth::PrincipalId;
@@ -921,11 +922,11 @@ pub(crate) async fn resolve_producers(
     {
         let build = builds.get(&input.name);
         input.producer = Producer::of(build, input.last_modified_epoch);
-        input.build = match build {
+        input.held = match build {
             Some(build) if matches!(input.producer, Producer::Build(_)) => {
                 held_by(store, &evidence.org_id, build).await?
             }
-            _ => None,
+            _ => HeldRows::Unrecorded,
         };
     }
     evidence.inputs_without_state = names
@@ -935,22 +936,51 @@ pub(crate) async fn resolve_producers(
     Ok(())
 }
 
-/// The recorded build whose rows `current`, a relation's current state,
-/// holds (#271): itself when it is a build, else, for a copy, the build it
-/// was copied from ([`Store::held_build`]), unless another write to the
-/// copy's relation may have come after it ([`copy_overwritten`]). `None`
-/// when that is unknown.
-async fn held_by(store: &Store, org_id: &str, current: &ExecutionRow) -> sqlx::Result<Option<i64>> {
+/// Which recorded execution's rows `current`, a relation's current state,
+/// holds (#271): its own, when it is a build and no copy into the relation
+/// may have written after it ([`Store::overlapping_copy`]); for a copy, the
+/// build it was copied from ([`Store::held_build`]), or the copy's own when
+/// that build is unknown, unless another write to the relation may have
+/// come after the copy ([`copy_overwritten`]). Otherwise unknown.
+pub(crate) async fn held_by(
+    store: &Store,
+    org_id: &str,
+    current: &ExecutionRow,
+) -> sqlx::Result<HeldRows> {
     if current.clone_source_table.is_none() {
-        return Ok(Some(current.id));
+        return Ok(if store.overlapping_copy(org_id, current).await? {
+            HeldRows::Unknown
+        } else {
+            HeldRows::Of(current.id)
+        });
     }
     if copy_overwritten(store, org_id, current).await? {
-        return Ok(None);
+        return Ok(HeldRows::Unknown);
     }
-    Ok(store
-        .held_build(org_id, current.clone())
-        .await?
-        .map(|held| held.id))
+    let held = store.held_build(org_id, current.clone()).await?;
+    Ok(HeldRows::Of(held.map_or(current.id, |held| held.id)))
+}
+
+/// Refuse an ordinary build that is the reuse candidate at Reuse
+/// qualification when a copy into its Target relation may have written
+/// after it ([`Store::overlapping_copy`], #271): it is current by its epoch,
+/// but the relation may hold the copy's rows. A data test has no Target
+/// relation.
+async fn refuse_if_a_copy_may_follow(
+    store: &Store,
+    org_id: &str,
+    selection: &mut reuse_candidate::Selection,
+) -> sqlx::Result<bool> {
+    let Some(candidate) = selection.candidate.as_ref() else {
+        return Ok(false);
+    };
+    let refused = candidate.clone_source_table.is_none()
+        && !candidate.target_table.is_empty()
+        && store.overlapping_copy(org_id, candidate).await?;
+    if refused {
+        selection.refuse_unproven_copy();
+    }
+    Ok(refused)
 }
 
 /// Whether `req` sends a Target relation that its reported tables do not
@@ -1003,7 +1033,8 @@ pub async fn submit_values(
         )
         .await?;
     let latest = current.clone();
-    let selection = reuse_candidate::for_seed(req, &evidence, current)?;
+    let mut selection = reuse_candidate::for_seed(req, &evidence, current)?;
+    refuse_if_a_copy_may_follow(store, org_id, &mut selection).await?;
     let mut refused_copy = None;
     if let Some(target) = result_copy::seed_copy_target(req, &selection, latest.as_ref()) {
         match seed_copy_fallback(store, org_id, req, &evidence, target).await? {
@@ -1290,21 +1321,12 @@ async fn revalidate_copy_candidate(
     evidence: &ExecutionEvidence,
     selection: &mut reuse_candidate::Selection,
 ) -> sqlx::Result<Option<JudgedCopy>> {
+    if refuse_if_a_copy_may_follow(store, org_id, selection).await? {
+        return Ok(None);
+    }
     let Some(candidate) = selection.candidate.as_ref() else {
         return Ok(None);
     };
-    // An ordinary build whose write overlapped a copy into its Target
-    // relation (neither finished before the other was granted), or with a
-    // copy into it still unconfirmed, is current by its epoch, but the
-    // relation may hold the copy's rows (#271). A data test has no Target
-    // relation.
-    if candidate.clone_source_table.is_none()
-        && !candidate.target_table.is_empty()
-        && store.overlapping_copy(org_id, candidate).await?
-    {
-        selection.refuse_unproven_copy();
-        return Ok(None);
-    }
     if crate::copy_lifecycle::registered_without_inputs(candidate) {
         return judge_registered_copy(store, org_id, req, evidence, selection)
             .await

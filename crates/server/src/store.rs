@@ -26,13 +26,11 @@ pub struct InputTable {
     /// every other input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_copy: Option<String>,
-    /// The recorded build whose rows the input held when it was read
-    /// (#271), by `executions.id`: the input's current ordinary build, or
-    /// for a copy the build it holds (`Store::held_build`). Recorded with a
-    /// `Build` producer; `None` when no such build is known. Another build
-    /// with the same logic and epoch still changed the input's rows.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub build: Option<i64>,
+    /// Which recorded execution's rows the input held when it was read
+    /// (#271), recorded with a `Build` producer. Another execution with the
+    /// same logic and epoch still changed the input's rows.
+    #[serde(default, skip_serializing_if = "HeldRows::is_unrecorded")]
+    pub held: HeldRows,
 }
 
 impl InputTable {
@@ -50,8 +48,57 @@ impl InputTable {
             last_modified_epoch: epoch,
             producer: Producer::Unrecorded,
             read_copy: None,
-            build: None,
+            held: HeldRows::Unrecorded,
         }
+    }
+}
+
+/// Which recorded execution's rows an input relation held when it was read
+/// (#271). Stored with each input as `"held": <executions.id> | null`;
+/// inputs recorded before #271 have no key.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HeldRows {
+    /// Not recorded: the input is judged by its epoch and producer alone.
+    #[default]
+    Unrecorded,
+    /// This execution's: the relation's ordinary build, or for a copy the
+    /// build it holds (`Store::held_build`), or the copy itself when that
+    /// build is unknown.
+    Of(i64),
+    /// Unknown: another write may have replaced them, or a recorded read
+    /// matches more than one write. Never the rows any input holds now.
+    Unknown,
+}
+
+impl HeldRows {
+    fn is_unrecorded(&self) -> bool {
+        matches!(self, Self::Unrecorded)
+    }
+
+    /// Whether an input now holding `current` holds the rows this read held.
+    /// Unrecorded matches anything.
+    pub(crate) fn admits(self, current: HeldRows) -> bool {
+        match (self, current) {
+            (Self::Unrecorded, _) => true,
+            (Self::Of(read), Self::Of(now)) => read == now,
+            _ => false,
+        }
+    }
+}
+
+impl Serialize for HeldRows {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Of(id) => s.serialize_some(id),
+            Self::Unrecorded | Self::Unknown => s.serialize_none(),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for HeldRows {
+    /// Only called when the key is present (`#[serde(default)]` covers absent).
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(Option::<i64>::deserialize(d)?.map_or(Self::Unknown, Self::Of))
     }
 }
 
@@ -558,6 +605,15 @@ impl Store {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// `n` new `executions.id` values, for rows written later
+    /// ([`ExecutionWrite::id`]).
+    pub(crate) async fn allocate_execution_ids(&self, n: usize) -> sqlx::Result<Vec<i64>> {
+        sqlx::query_scalar("SELECT nextval('executions_id_seq') FROM generate_series(1, $1)")
+            .bind(n as i64)
+            .fetch_all(&self.pool)
+            .await
+    }
+
     /// Insert one execution row (Submit and RegisterClone pending rows).
     pub(crate) async fn insert_execution(&self, row: &ExecutionWrite) -> sqlx::Result<()> {
         Self::insert_row(&self.pool, row).await
@@ -613,7 +669,7 @@ impl Store {
                 RETURNING seq
             )
             INSERT INTO executions (
-                org_id, target_table, execution_type, node_hash, node_body_hash,
+                id, org_id, target_table, execution_type, node_hash, node_body_hash,
                 node_configs_hash, node_contract_hash, node_unique_id, table_namespace,
                 dialect, input_tables, values_hash, status, request_id,
                 execution_decision_id, node_sql_hash, project_id, node_namespace_logic_hash,
@@ -623,7 +679,8 @@ impl Store {
                 data_test_key, clone_source_execution_id, principal_id, node_binding_hash,
                 fallback_input_tables, inserted_pending, granted_seq, confirmed_seq,
                 order_epoch
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,
+            ) VALUES (COALESCE($41::bigint, nextval('executions_id_seq')),
+                      $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,
                       $21,$22,$23,$24,CASE WHEN $25 THEN now() END,$26,$27,$28,$29,$30,$31,$32,$33,$34,
                       $35,$36,$37,$38,$39,$40, NOT $25,
                       (SELECT seq FROM next_write),
@@ -691,6 +748,7 @@ impl Store {
                 .as_ref()
                 .map(|inputs| serde_json::to_value(inputs).unwrap_or_default()),
         )
+        .bind(row.id)
         .execute(executor)
         .await?;
         Ok(())
@@ -747,6 +805,20 @@ impl Store {
                                 AND to_jsonb(pending.physical_target_key) = proof.body->'source_physical_key'
                                 AND pending.status = 'pending'
                           )
+                          -- Nor a confirmed copy into the source whose order
+                          -- with its current build the write order does not
+                          -- establish (`Store::overlapping_copy`, #271).
+                          AND NOT EXISTS (
+                              SELECT 1 FROM executions c
+                              WHERE c.org_id = pending_copy.org_id
+                                AND c.warehouse_family = pending_copy.warehouse_family
+                                AND NULLIF(c.table_namespace, '') IS NOT DISTINCT FROM NULLIF(pending_copy.table_namespace, '')
+                                AND to_jsonb(c.physical_target_key) = proof.body->'source_physical_key'
+                                AND c.id <> current_source.id
+                                AND c.status = 'confirmed' AND c.clone_source_table IS NOT NULL
+                                AND NOT (current_source.inserted_pending AND c.confirmed_seq < current_source.granted_seq)
+                                AND NOT (c.inserted_pending AND current_source.confirmed_seq < c.granted_seq)
+                          )
                     ) AS source_current
                 FROM executions pending_copy
                 CROSS JOIN LATERAL (VALUES
@@ -754,7 +826,8 @@ impl Store {
                     ('submit', pending_copy.submit_copy_provenance)
                 ) proof(kind, body)
                 LEFT JOIN LATERAL (
-                    SELECT source.id, source.last_modified_epoch
+                    SELECT source.id, source.last_modified_epoch, source.inserted_pending,
+                        source.granted_seq, source.confirmed_seq
                     FROM executions source
                     WHERE proof.body IS NOT NULL
                       AND source.org_id = pending_copy.org_id

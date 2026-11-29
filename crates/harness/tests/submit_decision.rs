@@ -1145,3 +1145,40 @@ async fn superseded_builds_keep_their_write_order() {
         (Some(6), Some(6))
     );
 }
+
+/// Dev's seed table holds a load of B; then a copy of prod's A load is
+/// granted over it. Until the copy confirms, the table may hold A: B's
+/// resubmit is reloaded, not reused (#271).
+#[tokio::test]
+async fn a_pending_seed_copy_over_a_load_blocks_its_reuse() {
+    let db = TestDatabase::new("submit_decision").await;
+    let state = db.state(false).await;
+    let store = &state.store;
+    load(store, environment_seed("prod").values("a"), BUILT).await;
+    load(store, environment_seed("dev").values("b"), BUILT + 1).await;
+    let resubmit_b = || {
+        environment_seed("dev")
+            .values("b")
+            .own_epoch(Some(BUILT + 1))
+    };
+    let before = submit_values(store, resubmit_b()).await;
+    assert!(
+        matches!(before, SubmitOutcome::Skip { .. }),
+        "B before the copy: {before:?}"
+    );
+    let outcome = submit_values(
+        store,
+        environment_seed("dev")
+            .values("a")
+            .own_epoch(Some(BUILT + 1)),
+    )
+    .await;
+    assert!(
+        matches!(outcome, SubmitOutcome::Copy { .. }),
+        "A is copied over B: {outcome:?}"
+    );
+    expect_load(
+        submit_values(store, resubmit_b()).await,
+        "B while the copy is pending",
+    );
+}

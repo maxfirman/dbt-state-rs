@@ -1139,14 +1139,11 @@ pub(crate) fn upstream_freshness<'a>(
             (Some(cur), Some(rec), false) if current.read_copy.is_some() && cur < rec => {
                 (true, true)
             }
-            // The input holds another build than the one the build read
-            // (#271): its rows changed, whatever epoch it reports.
+            // The input holds other rows than the build read (#271), or
+            // which rows either held is unknown: its rows changed, whatever
+            // epoch it reports.
             (Some(_), Some(_), false)
-                if first_recorded.is_some_and(|recorded| {
-                    matches!(recorded.producer, Producer::Build(_))
-                        && recorded.build.is_some()
-                        && current.build != recorded.build
-                }) =>
+                if first_recorded.is_some_and(|recorded| !recorded.held.admits(current.held)) =>
             {
                 (true, false)
             }
@@ -1191,7 +1188,7 @@ impl UpstreamFreshness {
             && self
                 .upstreams
                 .iter()
-                .all(|u| u.current_epoch == Some(u.anchor_epoch) && !u.unprovable)
+                .all(|u| u.current_epoch == Some(u.anchor_epoch) && !u.drifted && !u.unprovable)
     }
 }
 
@@ -1253,10 +1250,12 @@ fn evaluate_freshness(ctx: &SubmitContext, prev: &ExecutionRow) -> Freshness {
                 rebuild: None,
                 reuse,
                 drift_present,
+                // At the recorded epoch with the recorded rows: an input
+                // holding other rows at that epoch changed (#271).
                 upstreams_unchanged: f
                     .upstreams
                     .iter()
-                    .all(|u| u.current_epoch == Some(u.anchor_epoch)),
+                    .all(|u| u.current_epoch == Some(u.anchor_epoch) && !u.drifted),
             }
         }
     }
@@ -2181,25 +2180,29 @@ mod tests {
         assert_eq!(b.current_epoch, Some(999));
     }
 
-    /// An input holding another build than the one the recorded run read
-    /// drifted, at the same epoch and logic, and so did one whose build is
-    /// unknown now (#271). The same build, or any build when the recorded
-    /// run did not name one, is judged by its epoch.
+    /// An input holding other rows than the recorded run read drifted, at
+    /// the same epoch and logic, and so did one whose rows are unknown then
+    /// or now (#271). The same rows, or any when the recorded run did not
+    /// record them, are judged by the epoch.
     #[test]
-    fn another_build_of_an_input_at_the_same_epoch_is_drift() {
-        let read = |build| InputTable {
+    fn other_rows_of_an_input_at_the_same_epoch_are_drift() {
+        use crate::store::HeldRows::{Of, Unknown, Unrecorded};
+        let read = |held| InputTable {
             producer: Producer::Build("up".into()),
-            build,
+            held,
             ..tbl("a", 100)
         };
         let drifted = |recorded, current| {
             let prev = confirmed("h", vec![read(recorded)], Some(100));
             upstream_freshness(&ctx(&[read(current)]), &prev).drifted
         };
-        assert_eq!(drifted(Some(1), Some(2)), 1);
-        assert_eq!(drifted(Some(1), None), 1);
-        assert_eq!(drifted(Some(1), Some(1)), 0);
-        assert_eq!(drifted(None, Some(2)), 0);
+        assert_eq!(drifted(Of(1), Of(2)), 1);
+        assert_eq!(drifted(Of(1), Unknown), 1);
+        assert_eq!(drifted(Unknown, Of(1)), 1);
+        assert_eq!(drifted(Unknown, Unknown), 1);
+        assert_eq!(drifted(Of(1), Unrecorded), 1);
+        assert_eq!(drifted(Of(1), Of(1)), 0);
+        assert_eq!(drifted(Unrecorded, Of(2)), 0);
     }
 
     /// A changed genuine upstream name set short-circuits to

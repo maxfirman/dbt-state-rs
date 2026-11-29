@@ -1376,11 +1376,14 @@ Lifecycle:
   only writes that overlapped (whichever confirmation arrives first), and
   RecordExecutions outcomes, which have no grant, so a late report never
   places its write after a known later one. Each input is recorded with the
-  build its relation held when the submit read it (for a copy, the build it
-  holds): an input that holds another build since is upstream drift
-  whatever epoch it reports, also read through a copy. An ordinary build
-  with a copy into its relation pending, or overlapping it, is not reused,
-  on every Warehouse (#271,
+  execution its relation held when the submit read it (for a copy, the
+  build it holds, or the copy when that build is unknown), or that its rows
+  were unknown: an input that holds other rows since, or unknown ones, is
+  upstream drift whatever epoch it reports, also read through a copy. A
+  RecordExecutions read is placed by its epoch, and a tie leaves its rows
+  unknown. An ordinary build or seed load with a copy into its relation
+  pending, or overlapping it, is not reused, on every Warehouse, and is no
+  Databricks copy source (#271,
   [ADR 0007](adr/0007-lag-tolerance-and-upstream-producers.md#physical-completion-ordering-and-unknown-epochs)).
   Reuse of the relation's own build, its upstream producer for a consumer,
   and the build a copy of it holds all follow this order.

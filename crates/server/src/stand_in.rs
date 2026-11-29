@@ -20,7 +20,7 @@
 //! [`stand_in`] is pure; [`input_reads`] reads the copies and their sources.
 
 use crate::execution::{self, ExecutionEvidence};
-use crate::store::{ExecutionRow, InputTable, Producer, Store};
+use crate::store::{ExecutionRow, HeldRows, InputTable, Producer, Store};
 use std::collections::HashMap;
 
 /// `read`, an input as the submit reports it, read as the build its
@@ -59,7 +59,7 @@ pub(crate) fn stand_in(
         last_modified_epoch: source.last_modified_epoch,
         producer: Producer::Build(source.producer_identity()),
         read_copy: Some(read.name.clone()),
-        build: Some(source.id),
+        held: HeldRows::Of(source.id),
     })
 }
 

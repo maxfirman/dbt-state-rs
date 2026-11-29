@@ -1139,3 +1139,63 @@ async fn an_overlapping_ordinary_build_does_not_hide_a_copy() {
         .last_modified_epoch = Some(copied_at + 100);
     sc.expect_execute(next).await;
 }
+
+/// Dev's ordinary build over another input overlaps a copy of prod's
+/// build into the same relation, and both confirm. Dev's relation may hold
+/// either result, so it is no copy source: a copy of it into a third
+/// schema is not adopted by a submit over dev's input (#271).
+#[tokio::test]
+async fn an_overlapped_build_is_no_copy_source() {
+    let rows = entries();
+    let server = support::start_server().await;
+    let sc = Scenario::connect(&server)
+        .await
+        .org(support::captured_org(&rows[0]));
+    source(&sc, &rows).await;
+    let adopter: qc::SubmitEnrichedSqlRequest =
+        serde_json::from_value(rows[4].request.clone()).unwrap();
+    let dev_target = adopter.target_table.clone().unwrap();
+    let mut over_other = adopter.clone();
+    over_other.sql = over_other.sql.replace("`inputs`", "`other_inputs`");
+    for table in &mut over_other.tables {
+        table.name = table.name.replace("`inputs`", "`other_inputs`");
+    }
+    let ordinary = sc.execute_id(over_other.clone()).await;
+    let req: qc::CloneRequest = serde_json::from_value(rows[2].request.clone()).unwrap();
+    let ready = sc
+        .register_clone(req.clone())
+        .await
+        .unwrap()
+        .ready_to_clone
+        .unwrap();
+    let mut confirmation: qc::ConfirmExecutionRequest =
+        serde_json::from_value(rows[3].request.clone()).unwrap();
+    confirmation.request_id = ready.request_id;
+    let copied_at = confirmation.last_modified_epoch.unwrap();
+    assert!(sc.try_confirm(confirmation.clone()).await.unwrap().success);
+    let mut built = confirmation.clone();
+    built.request_id = ordinary;
+    built.last_modified_epoch = Some(copied_at + 100);
+    assert!(sc.try_confirm(built).await.unwrap().success);
+
+    let third = dev_target.replace("_dev`", "_ci`");
+    let mut onward = req;
+    onward.clone_source_table = dev_target.clone();
+    onward.target_table = third.clone();
+    onward.clone_source_last_modified_epoch = Some(copied_at + 100);
+    if let Some(ready) = sc.register_clone(onward).await.unwrap().ready_to_clone {
+        let mut confirm = confirmation;
+        confirm.request_id = ready.request_id;
+        confirm.last_modified_epoch = Some(copied_at + 200);
+        assert!(sc.try_confirm(confirm).await.unwrap().success);
+    }
+    let mut at_third = over_other;
+    at_third.target_table = Some(third.clone());
+    for table in &mut at_third.tables {
+        if table.name == dev_target {
+            table.name = third.clone();
+            table.last_modified_epoch = Some(copied_at + 200);
+        }
+    }
+    sc.expect_execute(at_third).await;
+}

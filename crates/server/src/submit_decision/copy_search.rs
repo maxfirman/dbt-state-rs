@@ -176,9 +176,7 @@ pub(super) fn reads_as_recorded(
     let holds_recorded = |stand_in: &InputTable| {
         recorded_read(stand_in).is_some_and(|recorded| {
             recorded.last_modified_epoch == stand_in.last_modified_epoch
-                && recorded
-                    .build
-                    .is_none_or(|build| stand_in.build == Some(build))
+                && recorded.held.admits(stand_in.held)
         })
     };
     let upstreams: Vec<&InputRead> = reads
@@ -338,7 +336,7 @@ pub(super) fn records_held_inputs(
             .map(|t| {
                 (
                     canonical_identifiers(&t.name),
-                    (t.last_modified_epoch, t.producer.clone(), t.build),
+                    (t.last_modified_epoch, t.producer.clone(), t.held),
                 )
             })
             .collect::<BTreeMap<_, _>>()

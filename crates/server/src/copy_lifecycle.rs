@@ -152,8 +152,8 @@ pub(crate) fn source_admits(evidence: &ExecutionEvidence, source: &ExecutionRow)
         && matching_inputs(&current, &recorded)
 }
 
-/// What an input was read as: its epoch, producer and the build it held.
-type ReadAs<'a> = (i64, &'a Producer, Option<i64>);
+/// What an input was read as: its epoch, producer and the rows it held.
+type ReadAs<'a> = (i64, &'a Producer, crate::store::HeldRows);
 
 fn matching_inputs(current: &[&InputTable], recorded: &[InputTable]) -> bool {
     fn keyed<'a>(
@@ -165,7 +165,7 @@ fn matching_inputs(current: &[&InputTable], recorded: &[InputTable]) -> bool {
             if matches!(t.producer, Producer::Unrecorded) {
                 return None;
             }
-            let entry = (epoch, &t.producer, t.build);
+            let entry = (epoch, &t.producer, t.held);
             if out
                 .insert(physical(&t.name), entry)
                 .is_some_and(|old| old != entry)
@@ -395,7 +395,7 @@ pub(crate) fn adopt_current_inputs(anchor: &mut ExecutionRow, current: &[InputTa
                 },
                 producer: Producer::Unrecorded,
                 read_copy: None,
-                build: None,
+                held: crate::store::HeldRows::Unrecorded,
             })
             .collect();
     }

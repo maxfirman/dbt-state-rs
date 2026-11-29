@@ -202,9 +202,13 @@ the downstream confirms after it, with its Explain tree), a copy of a
 rebuilt upstream read as a Stand-in, a copy replacing the upstream read, a
 copy into a dev build pending or confirmed, overlapping writes raised to
 one order epoch in both delivery orders, superseded builds keeping their
-order, and on Databricks a source replaced at a lower epoch, a same-epoch
-rebuild of the source's input before registration, and an ordinary build
-overlapping a copy.
+order, RecordExecutions consumers over a batch build and late records over
+a same-epoch rebuild, a copy granted into the upstream read, a replaced
+copy of unknown origin, the stale description within Lag tolerance, a
+pending seed copy over a load, and on Databricks a source replaced at a
+lower epoch, a same-epoch rebuild of the source's input before
+registration, an ordinary build overlapping a copy, and an overlapped
+build as a copy source.
 
 ## Reproduce
 

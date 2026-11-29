@@ -112,6 +112,54 @@ impl Store {
             .await
     }
 
+    /// The writes of `target_table`'s relation that a read at `epoch` may
+    /// have seen (#271): the confirmed ones with the two least epochs not
+    /// earlier than `epoch`, least first, and whether the relation has a
+    /// write no epoch places (pending, or confirmed without one).
+    pub(crate) async fn writes_read_at(
+        &self,
+        org_id: &str,
+        target_table: &str,
+        table_namespace: Option<&str>,
+        dialect: &str,
+        epoch: i64,
+    ) -> sqlx::Result<(Vec<ExecutionRow>, bool)> {
+        let scope = |query: &mut QueryBuilder<'_, Postgres>| {
+            query
+                .push(" FROM executions WHERE org_id = ")
+                .push_bind(org_id.to_owned())
+                .push(" AND warehouse_family = ")
+                .push_bind(warehouse_family(dialect))
+                .push(" AND NULLIF(table_namespace, '') IS NOT DISTINCT FROM ")
+                .push_bind(
+                    crate::execution::non_blank_namespace(table_namespace).map(str::to_owned),
+                )
+                .push(" AND physical_target_key = ")
+                .push_bind(Warehouse::physical_scope_key(dialect, target_table));
+        };
+        let mut query = QueryBuilder::new("SELECT ");
+        query.push(ExecutionRow::COLUMNS);
+        scope(&mut query);
+        query
+            .push(" AND status = 'confirmed' AND last_modified_epoch >= ")
+            .push_bind(epoch)
+            .push(" ORDER BY last_modified_epoch, id LIMIT 2");
+        let writes = query
+            .build_query_as::<ExecutionRow>()
+            .fetch_all(&self.pool)
+            .await?;
+        let mut query = QueryBuilder::new("SELECT EXISTS (SELECT 1");
+        scope(&mut query);
+        query.push(
+            " AND (status = 'pending' OR (status = 'confirmed' AND last_modified_epoch IS NULL)))",
+        );
+        let unplaced = query
+            .build_query_scalar::<bool>()
+            .fetch_one(&self.pool)
+            .await?;
+        Ok((writes, unplaced))
+    }
+
     /// Every confirmed build of a target in its physical scope, newest first
     /// (the first row is [`Store::current_target_state`]). Older rows never
     /// describe the target's current contents; they are read only to report
@@ -617,7 +665,9 @@ impl Store {
     }
 
     /// The latest confirmed Delta-compatible row at a source, provided no
-    /// pending State write can account for the observed physical contents.
+    /// pending State write can account for the observed physical contents,
+    /// nor a confirmed copy into the source that may have written after an
+    /// ordinary build there ([`Store::overlapping_copy`], #271).
     /// Its recorded inputs and cached results are proven decodable: corrupt
     /// recorded evidence on it fails the lookup.
     pub(crate) async fn current_delta_state_without_pending_writes(
@@ -632,12 +682,17 @@ impl Store {
             .push("SELECT ")
             .push(ExecutionRow::COLUMNS)
             .push(" FROM current_state WHERE (table_type IS NULL OR upper(table_type) IN ('DELTA', 'DELTA TABLE')) AND NOT EXISTS (SELECT 1 FROM executions pending WHERE pending.org_id = current_state.org_id AND pending.warehouse_family = current_state.warehouse_family AND NULLIF(pending.table_namespace, '') IS NOT DISTINCT FROM NULLIF(current_state.table_namespace, '') AND pending.physical_target_key = current_state.physical_target_key AND pending.status = 'pending')");
-        query
+        let Some(row) = query
             .build_query_as::<ExecutionRow>()
             .fetch_optional(&self.pool)
             .await?
-            .map(|row| row.into_checked(true))
-            .transpose()
+        else {
+            return Ok(None);
+        };
+        if row.clone_source_table.is_none() && self.overlapping_copy(org_id, &row).await? {
+            return Ok(None);
+        }
+        row.into_checked(true).map(Some)
     }
 
     /// The clone source's current confirmed build, by its physical target name

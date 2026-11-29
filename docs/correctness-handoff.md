@@ -203,12 +203,18 @@ Do not weaken these without new evidence.
   (ADR 0007 "Physical completion ordering", amended by #271), and so do
   the Databricks direct-copy grant and confirmation. Epochs order only
   overlapping writes and recorded outcomes. Each input is recorded with
-  the build its relation held at the submit (a copy's: the build it holds),
-  and an input that holds another build since is drift whatever epoch it
-  reports, also through a Stand-in; Explain reads the same recorded builds,
-  so it renders the outdated upstream. An ordinary build with a copy into
-  its relation pending, or overlapping it, is not reused, on every
-  Warehouse. An abandoned copy that is never confirmed keeps that relation
+  the rows its relation held at the submit (a build's own, a copy's build,
+  or the copy itself when that build is unknown; unknown while a copy into
+  the relation may have written after it), and an input that holds other
+  rows since, or unknown ones, is drift whatever epoch it reports, also
+  through a Stand-in; Explain reads the same recorded rows, so it renders
+  the outdated upstream. A RecordExecutions read is placed by its epoch
+  among the relation's writes and the batch's builds; a tie leaves its rows
+  unknown. An ordinary build (or seed load) with a copy into its relation
+  pending, or overlapping it, is not reused, on every Warehouse, and is no
+  Databricks copy source. Within Lag tolerance, a reuse over an upstream
+  rebuilt at its recorded epoch is described as stale; hosted's wording for
+  that equal-epoch case is unverified (open). An abandoned copy that is never confirmed keeps that relation
   rebuilding: no request id shows the copy will not write.
   DuckDB is exempt: its client validates the source in the copy's
   transaction. A copy whose own relation has another write pending or at

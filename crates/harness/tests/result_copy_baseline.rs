@@ -117,7 +117,7 @@ impl<'a> History<'a> {
         }
         if let Some(inputs) = row["input_tables"].as_array_mut() {
             for input in inputs {
-                if let Some(id) = input.get_mut("build") {
+                if let Some(id) = input.get_mut("held") {
                     execution_step(id);
                 }
             }
