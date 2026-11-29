@@ -756,10 +756,14 @@ impl Store {
                 clone_source_execution_id = CASE
                     WHEN $7 THEN NULL
                     -- A client-requested copy holds the build it recorded
-                    -- only while no other write to that build's Target
-                    -- relation could have come between: none pending, none
-                    -- submitted since (#271). Otherwise which rows it holds
-                    -- is unknown.
+                    -- only while the epochs prove no other write to that
+                    -- build's Target relation came between (#271): none
+                    -- pending, none confirmed at an epoch not earlier than
+                    -- the build's. Equal epochs cannot tell the writers
+                    -- apart; a late delivery of an older outcome is no
+                    -- overlap. Otherwise which rows it holds is unknown. The
+                    -- copy's own relation is checked where a later read
+                    -- relies on it (`stand_in::input_reads`).
                     WHEN node_sql_hash IS NULL AND clone_source_execution_id IS NOT NULL
                         AND EXISTS (
                             SELECT 1 FROM executions held
@@ -769,7 +773,10 @@ impl Store {
                              AND NULLIF(other.table_namespace, '') IS NOT DISTINCT FROM NULLIF(held.table_namespace, '')
                              AND other.physical_target_key = held.physical_target_key
                              AND other.id <> held.id
-                             AND (other.status = 'pending' OR other.id > held.id)
+                             AND (other.status = 'pending'
+                                  OR other.last_modified_epoch IS NULL
+                                  OR held.last_modified_epoch IS NULL
+                                  OR other.last_modified_epoch >= held.last_modified_epoch)
                             WHERE held.org_id = executions.org_id
                               AND held.id = executions.clone_source_execution_id
                         ) THEN NULL

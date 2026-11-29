@@ -621,14 +621,30 @@ from. As the Reuse candidate it is judged as that build
 - *A write that may have come between leaves the build unknown.* An epoch
   no later than the current build's confirmation does not show which build
   wrote it when another write overlapped: a build submitted earlier can
-  confirm after a later one overwrote the relation, whose epoch then
-  precedes the confirmation. So the copy records no build while a write to
-  the source is pending at registration (`CopySourceBuild::pending_write`),
-  and its Confirm clears the recorded build when a write to that build's
-  Target relation is pending or was submitted after it (`Store::confirm`).
-  This is the barrier Databricks direct registrations already use: a
+  confirm after a later one overwrote the relation, and two writers can
+  report one epoch. So the copy records no build while a write to the
+  source is pending at registration (`CopySourceBuild::pending_write`), and
+  its Confirm clears the recorded build when another write to that build's
+  Target relation is pending, or confirmed at an epoch not earlier than the
+  build's, or at an unknown one (`Store::confirm`). Equal epochs cannot tell
+  the writers apart. Only epochs order completed writes, as for current
+  state ([Physical completion ordering](#physical-completion-ordering-and-unknown-epochs)):
+  an older outcome delivered late (RecordExecutions) is no overlap, whatever
+  its row id. This is the barrier Databricks direct registrations use: a
   submission cannot show which pending write completes last, so a source
-  with an abandoned pending write gives its copies no known build.
+  with an abandoned pending write gives its RegisterClone copies no known
+  build, and each rebuilds once.
+- *A copy stands for its build only without an overlapping write to the
+  copy itself* (`stand_in::input_reads`, `Store::overlapping_write`). A
+  later read through the copy's relation (a Stand-in, for a downstream copy
+  or a data-test key) needs no other write to it pending, or confirmed at an
+  epoch not earlier than the copy's: an independent build that overwrote
+  the relation before the copy confirmed can still be pending, or report
+  the epoch the copy read after it. This is checked when the read relies on
+  it, not at the copy's Confirm, so an abandoned pending write costs the
+  reader one rebuild instead of leaving every later copy into the relation
+  without a build. The copy's own reuse by its Target relation keeps the
+  rule for an ordinary build (its Target relation as built).
 - *It is reused only over the inputs that build read*, each by name or as
   its Stand-in at the exact recorded epoch, with each reference binding as
   that build's did, for every kind (`copy_search::reads_as_recorded`,
@@ -641,7 +657,8 @@ from. As the Reuse candidate it is judged as that build
   rebuild's Explain anchor, with the inputs its build recorded, as named
   there: a build that read other inputs or bound them otherwise, or a copy
   without a recorded build (registered before migration 0029, a broken
-  chain, an overlapping write). The rebuild has the generic rebuild
+  chain, an overlapping write to its source), or a read through a copy with
+  an overlapping write to it. The rebuild has the generic rebuild
   description. Its codes are 6 / 6, as hosted, unless the Result copy
   search finds an equivalent under another name that read the submit's
   inputs: a kind the Warehouse does not copy on submit then reports it

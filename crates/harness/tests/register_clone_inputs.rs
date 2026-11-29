@@ -471,3 +471,177 @@ async fn a_copy_of_a_source_with_an_overlapping_write_has_no_known_build() {
 fn prod_relation(name: &str) -> String {
     relation(PROD_SCHEMA, name)
 }
+
+/// Builds A and B both write prod's relation, A first, and report the same
+/// epoch, so the epochs cannot tell which rows it holds. B's confirmation
+/// arrives first, then A's, both before the copy: whichever build is
+/// current, the copy has no known build, so the post-copy submit of A's SQL
+/// rebuilds, in either grant order.
+#[tokio::test]
+async fn a_copy_of_a_source_written_twice_at_one_epoch_has_no_known_build() {
+    for b_granted_first in [true, false] {
+        let server = start_server().await;
+        let sc = Scenario::connect(&server).await.at(NOW);
+        let prod_up = relation(PROD_SCHEMA, "UP");
+        sc.build(upstream(PROD_SCHEMA, "UP"), PROD_UP_EPOCH).await;
+        let build = |marker: &str| {
+            downstream(
+                ExecutionType::Merge,
+                PROD_SCHEMA,
+                "SM",
+                &prod_up,
+                PROD_UP_EPOCH,
+                None,
+            )
+            .sql(&format!(
+                "select id, v, '{marker}' as m from CDO_DEMO_DB.prod_state_demo.up"
+            ))
+        };
+        let (a, b) = if b_granted_first {
+            let b = sc.execute_id(build("b")).await;
+            (sc.execute_id(build("a")).await, b)
+        } else {
+            let a = sc.execute_id(build("a")).await;
+            (a, sc.execute_id(build("b")).await)
+        };
+        assert!(sc.confirm(&b, transient_at(PROD_DN_EPOCH)).await);
+        assert!(sc.confirm(&a, transient_at(PROD_DN_EPOCH)).await);
+        let copy = register(&sc, ExecutionType::Merge, "SM", "SM", PROD_DN_EPOCH).await;
+        assert!(sc.confirm(&copy, transient_at(COPY_EPOCH)).await);
+
+        let dev_a = downstream(
+            ExecutionType::Merge,
+            DEV_SCHEMA,
+            "SM",
+            &prod_up,
+            PROD_UP_EPOCH,
+            Some(COPY_EPOCH),
+        )
+        .sql("select id, v, 'a' as m from CDO_DEMO_DB.prod_state_demo.up");
+        assert_eq!(
+            sc.verdict(dev_a).await,
+            "ready_to_execute",
+            "B granted first: {b_granted_first}"
+        );
+    }
+}
+
+/// An older outcome of prod's relation recorded after its current build
+/// (RecordExecutions delivers it late) is no overlapping write: its epoch
+/// is earlier. The copy keeps the current build, and the post-copy submit
+/// over the shared upstream reuses it (the positive control of the overlap
+/// guard).
+#[tokio::test]
+async fn a_late_record_of_an_older_build_keeps_the_copys_build() {
+    let server = start_server().await;
+    let sc = Scenario::connect(&server).await.at(NOW);
+    let prod_up = relation(PROD_SCHEMA, "UP");
+    sc.build(upstream(PROD_SCHEMA, "UP"), PROD_UP_EPOCH).await;
+    let prod = downstream(
+        ExecutionType::Merge,
+        PROD_SCHEMA,
+        "SM",
+        &prod_up,
+        PROD_UP_EPOCH,
+        None,
+    );
+    sc.build_with(prod.clone(), transient_at(PROD_DN_EPOCH).runtime(1_500))
+        .await;
+    assert_eq!(
+        sc.record([prod.record(transient_at(PROD_DN_EPOCH - 3_000))])
+            .await
+            .expect("RecordExecutions"),
+        1
+    );
+    let copy = register(&sc, ExecutionType::Merge, "SM", "SM", PROD_DN_EPOCH).await;
+    assert!(sc.confirm(&copy, transient_at(COPY_EPOCH)).await);
+    let post_copy = downstream(
+        ExecutionType::Merge,
+        DEV_SCHEMA,
+        "SM",
+        &prod_up,
+        PROD_UP_EPOCH,
+        Some(COPY_EPOCH),
+    );
+    sc.expect_skip(post_copy).await;
+}
+
+/// A competing write to dev's upstream relation during its copy.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Competitor {
+    None,
+    /// Still pending when the downstream reads the relation.
+    Pending,
+    /// Wrote after the copy's DDL, before the copy read its epoch, so both
+    /// report the one epoch.
+    ConfirmedAtTheCopysEpoch,
+    /// Confirmed at an epoch before the copy's: by the epochs, the copy
+    /// wrote last (ADR 0007, physical completion ordering).
+    ConfirmedEarlier,
+}
+
+/// Prod's upstream and downstream are copied into dev. An independent dev
+/// build of the upstream overwrites the upstream copy before that copy
+/// confirms. While that build is pending, or when it reports the copy's
+/// epoch, the epochs cannot show which rows the dev upstream holds: it
+/// stands for no prod build, and the downstream copy over it rebuilds.
+/// Without a competing write, or when the competitor's epoch is earlier
+/// than the copy's, the dev upstream stands for prod's build and the copy
+/// is reused.
+#[tokio::test]
+async fn a_copy_overwritten_before_it_confirms_stands_for_no_build() {
+    for competitor in [
+        Competitor::None,
+        Competitor::Pending,
+        Competitor::ConfirmedAtTheCopysEpoch,
+        Competitor::ConfirmedEarlier,
+    ] {
+        let server = start_server().await;
+        let sc = Scenario::connect(&server).await.at(NOW);
+        let prod_up = relation(PROD_SCHEMA, "UP");
+        let dev_up = relation(DEV_SCHEMA, "UP");
+        sc.build(upstream(PROD_SCHEMA, "UP"), PROD_UP_EPOCH).await;
+        sc.build_with(
+            downstream(
+                ExecutionType::Merge,
+                PROD_SCHEMA,
+                "DM",
+                &prod_up,
+                PROD_UP_EPOCH,
+                None,
+            ),
+            transient_at(PROD_DN_EPOCH),
+        )
+        .await;
+        let up_copy = register(&sc, ExecutionType::Full, "UP", "UP", PROD_UP_EPOCH).await;
+        let dev_build = match competitor {
+            Competitor::None => None,
+            _ => Some(sc.execute_id(upstream(DEV_SCHEMA, "UP")).await),
+        };
+        assert!(sc.confirm(&up_copy, transient_at(DEV_UP_EPOCH)).await);
+        let competitor_epoch = match competitor {
+            Competitor::ConfirmedAtTheCopysEpoch => Some(DEV_UP_EPOCH),
+            Competitor::ConfirmedEarlier => Some(DEV_UP_EPOCH - 50),
+            Competitor::None | Competitor::Pending => None,
+        };
+        if let (Some(epoch), Some(id)) = (competitor_epoch, &dev_build) {
+            assert!(sc.confirm(id, transient_at(epoch)).await);
+        }
+        let dn_copy = register(&sc, ExecutionType::Merge, "DM", "DM", PROD_DN_EPOCH).await;
+        assert!(sc.confirm(&dn_copy, transient_at(COPY_EPOCH)).await);
+
+        let post_copy = downstream(
+            ExecutionType::Merge,
+            DEV_SCHEMA,
+            "DM",
+            &dev_up,
+            DEV_UP_EPOCH,
+            Some(COPY_EPOCH),
+        );
+        let expected = match competitor {
+            Competitor::None | Competitor::ConfirmedEarlier => "skip_execution",
+            Competitor::Pending | Competitor::ConfirmedAtTheCopysEpoch => "ready_to_execute",
+        };
+        assert_eq!(sc.verdict(post_copy).await, expected, "{competitor:?}");
+    }
+}

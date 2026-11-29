@@ -152,9 +152,11 @@ first post-copy submit / after the rerun / Reference.
 1. Registration records the build the copy holds
    (`clone_source_execution_id`) when the request's source epoch is no
    later than that build's confirmation (or absent), unless a write to the
-   source is pending; Confirm clears it when a write to the source is
-   pending or was submitted since (review of PR #279: an earlier build can
-   confirm after a later one overwrote the relation). Before, only an equal
+   source is pending; Confirm clears it when another write to the source is
+   pending or confirmed at an epoch not earlier than the build's (reviews of
+   PR #279: an earlier build can confirm after a later one overwrote the
+   relation, or both report one epoch). A read through a copy stands for
+   its build only without such a write to the copy's own relation. Before, only an equal
    epoch recorded it, so none of these copies did. A DuckDB incremental
    copy records the build at the exact epoch it already required.
 2. As the Reuse candidate, the copy is judged as that build
@@ -173,7 +175,10 @@ Regressions: the hosted capture replays in `conformance.rs` (with no new
 gap); `register_clone_inputs.rs` covers case I (both kinds, the exact tree
 and the rerun SKIP), case S, an upstream changed between the source build
 and the copy, a copy without source ancestry, inputs that traded places
-(with the same-name control) and a source write overlapping the copy.
+(with the same-name control), a source write overlapping the copy, two
+source writes at one epoch in both grant orders, a late record of an older
+build (the positive control) and a write overwriting an upstream copy
+before it confirms.
 
 ## Reproduce
 

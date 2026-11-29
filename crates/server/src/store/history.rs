@@ -668,6 +668,40 @@ impl Store {
         }))
     }
 
+    /// Whether a write other than `row` to `row`'s Target relation, in its
+    /// physical scope, could have come after it: one pending, or one
+    /// confirmed at an epoch not earlier than `row`'s, or at an unknown
+    /// epoch (#271). Equal epochs cannot tell the writers apart.
+    pub(crate) async fn overlapping_write(
+        &self,
+        org_id: &str,
+        row: &ExecutionRow,
+    ) -> sqlx::Result<bool> {
+        let Some(epoch) = row.last_modified_epoch else {
+            return Ok(true);
+        };
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM executions WHERE org_id = $1 AND id <> $2 \
+             AND warehouse_family = $3 \
+             AND NULLIF(table_namespace, '') IS NOT DISTINCT FROM $4 \
+             AND physical_target_key = $5 \
+             AND (status = 'pending' OR last_modified_epoch IS NULL OR last_modified_epoch >= $6))",
+        )
+        .bind(org_id)
+        .bind(row.id)
+        .bind(warehouse_family(&row.dialect))
+        .bind(crate::execution::non_blank_namespace(
+            row.table_namespace.as_deref(),
+        ))
+        .bind(Warehouse::physical_scope_key(
+            &row.dialect,
+            &row.target_table,
+        ))
+        .bind(epoch)
+        .fetch_one(&self.pool)
+        .await
+    }
+
     /// Whether a write to `target` in its physical scope is pending: one
     /// submitted and not yet confirmed. Until it confirms, which build the
     /// relation holds is ambiguous: it may have written before the current

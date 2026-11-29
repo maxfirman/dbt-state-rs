@@ -2,8 +2,10 @@
 //! inputs"): which recorded build a relation a workload reads stands for.
 //!
 //! A relation that is the Target relation of a copy this server recorded (a
-//! Result copy on submit or a RegisterClone), unchanged since the copy,
-//! stands for the confirmed build it was copied from. Hosted reads a dev
+//! Result copy on submit or a RegisterClone), unchanged since the copy and
+//! with no other write to it that may have come after the copy (pending, or
+//! confirmed at an epoch not earlier than the copy's; #271), stands for the
+//! confirmed build it was copied from. Hosted reads a dev
 //! test over a copy of the prod upstream as the prod test (VERIFIED LIVE
 //! 2026-11-21, `data_test_history.jsonl` F34, F31, F33, F35). Names or
 //! schema abstraction never make two relations one: a dev relation with the
@@ -93,6 +95,13 @@ pub(crate) async fn input_reads(
         let copy = current
             .get(&input.name)
             .and_then(|copy| Some((copy, copy.clone_source_execution_id?)));
+        // A write that may have come after the copy leaves the relation's
+        // rows unknown (#271): an earlier writer can still be pending, or
+        // report the epoch the copy reported.
+        let copy = match copy {
+            Some((copy, _)) if store.overlapping_write(&evidence.org_id, copy).await? => None,
+            copy => copy,
+        };
         let stand_in = match copy {
             Some((copy, source_id)) => {
                 if let std::collections::hash_map::Entry::Vacant(slot) = sources.entry(source_id) {
