@@ -175,6 +175,16 @@ Independent Databricks writes verify the relation contents in both orders.
 confirmation receipt and insertion order break equal-epoch ties. Select the
 current row before identity and eligibility. This definition is shared by own
 Target relation history, current upstream producers and current copy sources.
+
+> **Amended by #271:** a write the server knows came later is current
+> first, whatever epoch it reports: one granted after another had finished
+> (confirmed, or recorded by RecordExecutions) wrote last. The order is the
+> organization's write counter (`write_order`, `granted_seq`,
+> `confirmed_seq`, migration 0040). A recorded outcome has no grant, so it
+> is never known to have come later. The epochs still order every other
+> pair: writes that overlapped, and recorded outcomes. Own Target relation
+> history, upstream producers, copy sources and RegisterClone sources all
+> read this one order (`store::history::PHYSICAL_ORDER`).
 Logical UID histories and immutable copy ancestry at a child's submit time
 retain their separate ordering semantics.
 
@@ -652,8 +662,9 @@ from. As the Reuse candidate it is judged as that build
 - *A copy is evidence of its build only without an overlapping write to
   the copy's own relation* (`Store::overlapping_write`): another write
   counts unless the write order shows it confirmed before the copy was
-  granted (or, for a recorded outcome, which has no grant, it reported an
-  epoch before the copy's). One granted after the copy finished that
+  granted (or, for a recorded outcome or a recorded row, which have no
+  grant, it reported an epoch before the copy's and was not granted after
+  the row finished). One granted after the copy finished that
   reports an earlier epoch still wrote last. This holds for the copy's
   reuse by its own Target relation, its selection as another copy's
   source and a read through it by another node. A refused Result copy may
@@ -665,9 +676,10 @@ from. As the Reuse candidate it is judged as that build
   current state is no longer the execution it selected (replaced since the
   lookup: a grant would name the selected execution's epoch over other
   rows), or which another write to its relation may have overwritten, by
-  the same rule (except on DuckDB, as above). The same rule makes an
-  ordinary build overwritten by a later write with an earlier epoch no
-  copy source. A decision
+  the same rule (except on DuckDB, as above). A later write with an earlier
+  epoch is the relation's current state
+  ([Physical completion ordering](#physical-completion-ordering-and-unknown-epochs)),
+  so the build it overwrote is no copy source. A decision
   that only reports the candidate as its equivalent (the chain limit, a kind
   not copied on submit) still does.
 - *It is reused only over the inputs that build read*, each by name or as

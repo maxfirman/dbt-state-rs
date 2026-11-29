@@ -697,8 +697,13 @@ impl Store {
         // Transition pending→confirmed, writing the outcome exactly once.
         let affected = sqlx::query(
             r#"
+            -- The next value of the write order, taken only when there is
+            -- a pending row to confirm.
             WITH next_write AS (
-                INSERT INTO write_order (org_id, seq) VALUES ($1, 1)
+                INSERT INTO write_order (org_id, seq)
+                SELECT $1, 1 WHERE EXISTS (
+                    SELECT 1 FROM executions
+                    WHERE org_id = $1 AND request_id = ($2::uuid)::text AND status = 'pending')
                 ON CONFLICT (org_id) DO UPDATE SET seq = write_order.seq + 1
                 RETURNING seq
             ), frozen_sources AS (

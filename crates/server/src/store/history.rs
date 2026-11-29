@@ -23,12 +23,24 @@ pub(crate) struct QueryDiagnosticReference {
     pub source_name: String,
 }
 
-// Physical completion order is independent of confirmation delivery order.
-// A confirmed legacy row without an epoch is deliberately a permanent cold
+// The order of a relation's confirmed writes, latest first, over
+// `executions` rows (pending rows are filtered out first). A write the
+// server knows came later comes first: one granted after another had
+// finished (#271, the write order of migration 0040) wrote last, whatever
+// epoch it reports. A recorded outcome has no grant, so it is never known
+// to have come later. The epochs order every other pair: physical
+// completion order, independent of confirmation delivery order. A
+// confirmed legacy row without an epoch is deliberately a permanent cold
 // miss: neither a late confirmation nor historical Record delivery can prove
-// that it replaced the unknown result. Pending rows are filtered out first.
-const PHYSICAL_ORDER: &str =
-    "last_modified_epoch DESC NULLS FIRST, confirmed_at DESC NULLS LAST, id DESC";
+// that it replaced the unknown result.
+const PHYSICAL_ORDER: &str = "EXISTS (SELECT 1 FROM executions later \
+    WHERE later.org_id = executions.org_id \
+      AND later.warehouse_family = executions.warehouse_family \
+      AND NULLIF(later.table_namespace, '') IS NOT DISTINCT FROM NULLIF(executions.table_namespace, '') \
+      AND later.physical_target_key = executions.physical_target_key \
+      AND later.status = 'confirmed' AND later.inserted_pending \
+      AND later.granted_seq > executions.confirmed_seq), \
+    last_modified_epoch DESC NULLS FIRST, confirmed_at DESC NULLS LAST, id DESC";
 
 /// The physical warehouse family a dialect's history is scoped by; matches the
 /// generated `executions.warehouse_family` column.
@@ -671,7 +683,8 @@ impl Store {
     /// write order shows it confirmed before `row` was granted (W's client
     /// had finished writing before `row`'s was told to write), or, for a
     /// recorded outcome or a recorded `row`, which have no grant, when W
-    /// confirmed at an epoch before `row`'s. A client's epochs do not order
+    /// confirmed at an epoch before `row`'s and was not granted after `row`
+    /// finished. A client's epochs do not order
     /// overlapping writes: W granted after `row` finished can report an
     /// earlier epoch. Every pending W counts.
     pub(crate) async fn overlapping_write(
@@ -698,8 +711,10 @@ impl Store {
                     w.status = 'confirmed' AND (
                         -- Confirmed before `row` was granted.
                         (r.inserted_pending AND w.confirmed_seq < r.granted_seq)
-                        -- No grant to order by: the epochs.
+                        -- No grant to order by: the epochs, unless W was
+                        -- granted after `row` finished.
                         OR ((r.inserted_pending IS NOT TRUE OR w.inserted_pending IS NOT TRUE)
+                            AND NOT (w.inserted_pending AND w.granted_seq > r.confirmed_seq)
                             AND w.last_modified_epoch < r.last_modified_epoch)))
             )
             "#,
@@ -725,7 +740,8 @@ impl Store {
     /// an older write whenever it arrives. It is ruled out when recorded
     /// before `source` was granted, or at an epoch outside the one from
     /// `source`'s through the copy's (in either order). A recorded `source`
-    /// has no grant either: only epochs rule W out.
+    /// has no grant either: epochs rule W out, unless W was granted after
+    /// `source` was recorded.
     ///
     /// A Warehouse whose client checks the source's evidence in the
     /// transaction that reads its rows (`Warehouse::copy_validates_source`:
@@ -764,8 +780,10 @@ impl Store {
                     -- Completed after the copy.
                     OR (w.status = 'confirmed'
                         AND w.last_modified_epoch > GREATEST(a.last_modified_epoch, c.last_modified_epoch))
-                    -- A recorded outcome, or a recorded build: the epochs.
+                    -- A recorded outcome, or a recorded build: the epochs,
+                    -- unless W was granted after the build finished.
                     OR ((w.inserted_pending IS NOT TRUE OR a.inserted_pending IS NOT TRUE)
+                        AND NOT (w.inserted_pending AND w.granted_seq > a.confirmed_seq)
                         AND w.status = 'confirmed'
                         AND w.last_modified_epoch < LEAST(a.last_modified_epoch, c.last_modified_epoch))
                   )

@@ -1370,6 +1370,13 @@ Lifecycle:
   a capture whose post-copy submit also differed in schema and an added
   predicate (`clone_chain_source_age.jsonl` entry 4; this server rebuilds,
   pinned by `clone_chain_provenance.rs::registerclone_source_age_chain_exact_replay`).
+- A relation's current state is the write the server knows came last: one
+  granted after another had finished wrote last even when it reports an
+  earlier epoch. The epochs order only writes that overlapped, and
+  RecordExecutions outcomes, which have no grant (#271,
+  [ADR 0007](adr/0007-lag-tolerance-and-upstream-producers.md#physical-completion-ordering-and-unknown-epochs)).
+  Reuse of the relation's own build, its upstream producer for a consumer,
+  and the build a copy of it holds all follow this order.
 - A later submit that cannot adopt the copy (its logic differs from the
   inherited one even read in the source's schema, or none was inherited)
   rebuilds with the same wire answer as an identity mismatch (6 / 6) and the

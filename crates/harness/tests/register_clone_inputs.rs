@@ -1227,3 +1227,223 @@ async fn an_outcome_recorded_before_the_build_was_granted_is_no_overlap() {
     .sql("select id, v, 'a' as m from CDO_DEMO_DB.prod_state_demo.up");
     assert_eq!(sc.verdict(dev_a).await, "skip_execution");
 }
+
+/// How prod's build A was recorded.
+#[derive(Debug, Clone, Copy)]
+enum Recorded {
+    SubmitAndConfirm,
+    RecordExecutions,
+}
+
+/// After build A of prod's `M` was acknowledged, by either path, build B
+/// of other SQL is granted and confirmed, reporting an epoch 100 ms
+/// earlier. The server knows B wrote last, so prod's `M` holds B: dev's
+/// fresh submit of A is not copied from it, and a RegisterClone of it into
+/// dev copies B, which A's next submit does not reuse.
+#[tokio::test]
+async fn a_write_granted_after_a_recorded_build_wrote_last() {
+    for recorded in [Recorded::SubmitAndConfirm, Recorded::RecordExecutions] {
+        for register in [false, true] {
+            let server = start_server().await;
+            let sc = Scenario::connect(&server).await;
+            sc.build(upstream("raw", "UP"), PROD_UP_EPOCH).await;
+            let a = table_over_raw(PROD_SCHEMA, "a");
+            match recorded {
+                Recorded::SubmitAndConfirm => {
+                    sc.build_with(a, transient_at(PROD_DN_EPOCH)).await;
+                }
+                Recorded::RecordExecutions => {
+                    let stored = sc
+                        .record([a.record(transient_at(PROD_DN_EPOCH))])
+                        .await
+                        .expect("record");
+                    assert_eq!(stored, 1);
+                }
+            }
+            let b = sc
+                .execute_id(table_over_raw(PROD_SCHEMA, "b").own_epoch(Some(PROD_DN_EPOCH)))
+                .await;
+            assert!(sc.confirm(&b, transient_at(PROD_DN_EPOCH - 100)).await);
+            let context = format!("{recorded:?}, registered: {register}");
+            if !register {
+                let dev = sc
+                    .submit(table_over_raw(DEV_SCHEMA, "a").own_epoch(None))
+                    .await;
+                assert_eq!(variant(&dev), "ready_to_execute", "{context}");
+                continue;
+            }
+            let copy = sc
+                .register_clone(
+                    demo::copy(&relation(PROD_SCHEMA, "M"), &relation(DEV_SCHEMA, "M"))
+                        .source_epoch(PROD_DN_EPOCH - 100)
+                        .label("dbt_node_unique_id", "model.jaffle_shop.m"),
+                )
+                .await
+                .expect("RegisterClone")
+                .ready_to_clone
+                .expect("the copy is granted")
+                .request_id;
+            assert!(sc.confirm(&copy, transient_at(COPY_EPOCH)).await);
+            let dev = sc
+                .submit(table_over_raw(DEV_SCHEMA, "a").own_epoch(Some(COPY_EPOCH)))
+                .await;
+            assert_ne!(variant(&dev), "skip_execution", "{context}");
+        }
+    }
+}
+
+/// Dev built its own downstream over its own upstream. A copy of prod's
+/// downstream then replaces it, reporting an epoch 100 ms below the dev
+/// build's. The server granted the copy after the dev build finished, so
+/// the copy is dev's current state and is judged as a copy: over dev's own
+/// upstream it rebuilds.
+#[tokio::test]
+async fn a_copy_over_an_earlier_reported_build_is_the_current_state() {
+    for (kind, name, up) in [
+        (ExecutionType::Merge, "DM", "UM"),
+        (ExecutionType::Snapshot, "DS", "US"),
+    ] {
+        let server = start_server().await;
+        let sc = Scenario::connect(&server).await.at(NOW);
+        let prod_up = relation(PROD_SCHEMA, up);
+        let dev_up = relation(DEV_SCHEMA, up);
+        sc.build(upstream(PROD_SCHEMA, up), PROD_UP_EPOCH).await;
+        sc.build(upstream(DEV_SCHEMA, up), DEV_UP_EPOCH).await;
+        let dev_built = COPY_EPOCH;
+        sc.build_with(
+            downstream(kind, DEV_SCHEMA, name, &dev_up, DEV_UP_EPOCH, None),
+            transient_at(dev_built),
+        )
+        .await;
+        sc.build_with(
+            downstream(kind, PROD_SCHEMA, name, &prod_up, PROD_UP_EPOCH, None),
+            transient_at(PROD_DN_EPOCH),
+        )
+        .await;
+        let copy = register(&sc, kind, name, name, PROD_DN_EPOCH).await;
+        assert!(sc.confirm(&copy, transient_at(dev_built - 100)).await);
+        let post_copy = downstream(
+            kind,
+            DEV_SCHEMA,
+            name,
+            &dev_up,
+            DEV_UP_EPOCH,
+            Some(dev_built - 100),
+        );
+        assert_eq!(sc.verdict(post_copy).await, "ready_to_execute", "{name}");
+    }
+}
+
+/// Prod's upstream is replaced, after prod's downstream was built, by
+/// other SQL reporting an epoch 100 ms earlier. The server knows the
+/// replacement wrote last, so it is the upstream's producer now: the copy
+/// of prod's downstream, which read the previous producer, is rebuilt in
+/// dev at zero Lag tolerance.
+#[tokio::test]
+async fn a_replaced_upstream_producer_is_a_change_for_the_copy() {
+    let server = start_server().await;
+    let sc = Scenario::connect(&server).await.at(NOW);
+    let prod_up = relation(PROD_SCHEMA, "UP");
+    sc.build(upstream(PROD_SCHEMA, "UP"), PROD_UP_EPOCH).await;
+    sc.build_with(
+        downstream(
+            ExecutionType::Merge,
+            PROD_SCHEMA,
+            "SM",
+            &prod_up,
+            PROD_UP_EPOCH,
+            None,
+        ),
+        transient_at(PROD_DN_EPOCH),
+    )
+    .await;
+    let replacement = sc
+        .execute_id(
+            upstream(PROD_SCHEMA, "UP")
+                .sql("select id, v, 'other' as m from CDO_DEMO_DB.prod_state_demo.in_up")
+                .own_epoch(Some(PROD_UP_EPOCH)),
+        )
+        .await;
+    assert!(
+        sc.confirm(&replacement, transient_at(PROD_UP_EPOCH - 100))
+            .await
+    );
+    let copy = register(&sc, ExecutionType::Merge, "SM", "SM", PROD_DN_EPOCH).await;
+    assert!(sc.confirm(&copy, transient_at(COPY_EPOCH)).await);
+    let post_copy = downstream(
+        ExecutionType::Merge,
+        DEV_SCHEMA,
+        "SM",
+        &prod_up,
+        PROD_UP_EPOCH - 100,
+        Some(COPY_EPOCH),
+    );
+    assert_eq!(sc.verdict(post_copy).await, "ready_to_execute");
+}
+
+/// Prod's B is confirmed, then A is granted and confirmed reporting an
+/// epoch 100 ms earlier. The server knows A wrote last: a copy registered
+/// after both holds A, and over the shared input dev reuses it.
+#[tokio::test]
+async fn a_copy_registered_after_a_later_write_with_an_earlier_epoch_holds_it() {
+    let server = start_server().await;
+    let sc = Scenario::connect(&server).await.at(NOW);
+    let prod_up = relation(PROD_SCHEMA, "UP");
+    sc.build(upstream(PROD_SCHEMA, "UP"), PROD_UP_EPOCH).await;
+    let build = |marker: &str| {
+        downstream(
+            ExecutionType::Merge,
+            PROD_SCHEMA,
+            "SM",
+            &prod_up,
+            PROD_UP_EPOCH,
+            None,
+        )
+        .sql(&format!(
+            "select id, v, '{marker}' as m from CDO_DEMO_DB.prod_state_demo.up"
+        ))
+    };
+    sc.build_with(build("b"), transient_at(PROD_DN_EPOCH)).await;
+    let a = sc
+        .execute_id(build("a").own_epoch(Some(PROD_DN_EPOCH)))
+        .await;
+    assert!(sc.confirm(&a, transient_at(PROD_DN_EPOCH - 100)).await);
+    let copy = register(&sc, ExecutionType::Merge, "SM", "SM", PROD_DN_EPOCH - 100).await;
+    assert!(sc.confirm(&copy, transient_at(COPY_EPOCH)).await);
+    let dev_a = downstream(
+        ExecutionType::Merge,
+        DEV_SCHEMA,
+        "SM",
+        &prod_up,
+        PROD_UP_EPOCH,
+        Some(COPY_EPOCH),
+    )
+    .sql("select id, v, 'a' as m from CDO_DEMO_DB.prod_state_demo.up");
+    assert_eq!(sc.verdict(dev_a).await, "skip_execution");
+}
+
+/// A confirmation of an unknown request changes no write order.
+#[tokio::test]
+async fn confirming_an_unknown_request_takes_no_write_order() {
+    let server = start_server().await;
+    let sc = Scenario::connect(&server).await;
+    let seq = || async {
+        sqlx::query_scalar::<_, i64>("SELECT seq FROM write_order WHERE org_id = 'local'")
+            .fetch_optional(support::rows::Db::pool(&server))
+            .await
+            .expect("read write order")
+    };
+    assert!(sc
+        .try_confirm(transient_at(1).confirm(&uuid::Uuid::now_v7().to_string()))
+        .await
+        .is_err());
+    assert_eq!(seq().await, None);
+    sc.build(upstream(PROD_SCHEMA, "UP"), PROD_UP_EPOCH).await;
+    let after_build = seq().await;
+    assert_eq!(after_build, Some(2), "the grant and its confirmation");
+    assert!(sc
+        .try_confirm(transient_at(1).confirm(&uuid::Uuid::now_v7().to_string()))
+        .await
+        .is_err());
+    assert_eq!(seq().await, after_build);
+}

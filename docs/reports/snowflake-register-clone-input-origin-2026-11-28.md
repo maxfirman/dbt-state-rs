@@ -191,8 +191,11 @@ reversed copy epochs, a DuckDB transaction-validated copy, a source write
 pending at registration in both confirmation orders, a source
 write granted after the copy confirmed (also with another organization's
 write between), a source replaced after its selection, a later write with
-an earlier epoch over a copy and over a copy source, and an outcome
-recorded before the build was granted.
+an earlier epoch over a copy and over a copy source, an outcome recorded
+before the build was granted, a write granted after a submitted or recorded
+build, a copy over an earlier-reported dev build (MERGE and snapshot), a
+replaced upstream producer, a copy registered after a later write with an
+earlier epoch, and an unknown confirmation taking no write order.
 
 ## Reproduce
 
