@@ -153,7 +153,7 @@ first post-copy submit / after the rerun / Reference.
    (`clone_source_execution_id`) when the request's source epoch is no
    later than that build's confirmation (or absent), unless a write to the
    source may have come between the build and the copy's read by the
-   server's transaction order (granted before the copy confirmed, not
+   server's write order (granted before the copy confirmed, not
    confirmed before the build was granted, not completed after the copy),
    whenever its confirmation arrives (reviews of PR #279: an earlier
    build can confirm after a later one overwrote the relation, both can
@@ -188,10 +188,11 @@ source, a late source record in both delivery orders, a pending
 destination write in both grant orders, a chain over a source with a
 pending writer, a source write after the copy in both delivery orders,
 reversed copy epochs, a DuckDB transaction-validated copy, a source write
-pending at registration in both confirmation orders, an in-place
-upgrade at either point of the copy with a writer in flight (contended and
-clean), a source write granted after the copy confirmed (also with another
-organization's write between) and a source replaced after its selection.
+pending at registration in both confirmation orders, a source
+write granted after the copy confirmed (also with another organization's
+write between), a source replaced after its selection, a later write with
+an earlier epoch over a copy and over a copy source, and an outcome
+recorded before the build was granted.
 
 ## Reproduce
 

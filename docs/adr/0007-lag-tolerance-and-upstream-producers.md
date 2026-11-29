@@ -622,36 +622,28 @@ from. As the Reuse candidate it is judged as that build
   client's epochs do not order overlapping writes: a build submitted
   earlier can confirm after a later one overwrote the relation, two writers
   can report one epoch, and one granted after the build completed can
-  report an earlier epoch. So whenever the build is relied on
-  (`Store::held_build`, Stand-ins), another write W to the source counts
-  against it (`Store::source_overwritten`) unless the server's own order,
-  or a later epoch, rules W out:
-  - W was granted after the copy confirmed: not visible in the snapshot the
-    copy's confirmation was decided in (`executions.confirm_snapshot`), so
-    W's client was told to write after the copy's client had read;
-  - W confirmed before the build was granted: visible in the snapshot the
-    build's grant was decided in (`grant_snapshot`), so W's client had
+  report an earlier epoch. The server's own order does. Every grant (a
+  pending submit or registration), recorded outcome and confirmation takes
+  the next value of its organization's write counter in the statement that
+  writes it (`write_order`, `executions.granted_seq`, `confirmed_seq`,
+  migration 0040). The counter's row lock makes that commit order, and it
+  is plain data, so a dump and restore keeps it. Whenever the build is
+  relied on (`Store::held_build`, Stand-ins), another write W to the source
+  counts against it (`Store::source_overwritten`) unless:
+  - W was granted after the copy confirmed, so W's client was told to write
+    after the copy's client had read;
+  - W confirmed, or was recorded, before the build was granted, so it had
     finished writing;
   - W completed at an epoch after the copy's.
 
-  The order is transaction visibility (migration 0040: `inserted_xid`,
-  `confirmed_xid`, both snapshots), scoped to the relation's own writes, so
-  another organization's write, an id allocated before its transaction
-  commits, and the order in which confirmations arrive change nothing. A
-  pending W counts unless granted after the copy confirmed.
-
-  A recorded outcome (RecordExecutions, `inserted_pending = false`) has no
-  grant and can describe an older write whenever it arrives: it counts at
-  an epoch between the build's and the copy's, in either order, or at an
-  unknown one.
-
-  Rows written before migration 0040 have no order; an insert or
-  confirmation then preceded every snapshot recorded since. A build
-  granted before the upgrade cannot rule W out by its grant: W inserted and
-  confirmed before the upgrade too is placed by an epoch before both, and
-  any other W, including one in flight at the upgrade, counts unless ruled
-  out as above. A write that is never confirmed leaves its relation's
-  copies without a known build, and each rebuilds once.
+  A pending W counts unless granted after the copy confirmed, whichever
+  confirmation arrives first. A recorded outcome (RecordExecutions,
+  `inserted_pending = false`) can describe an older write whenever it
+  arrives: recorded after the build was granted, it counts at an epoch
+  between the build's and the copy's, in either order. A row with no
+  recorded order is never ruled out by it. A write that is never confirmed
+  leaves its relation's copies without a known build, and each rebuilds
+  once.
 - *DuckDB's client proves the build it copied.* It checks the source's
   evidence against the epoch the server required in the transaction that
   reads its rows, and builds otherwise (`Warehouse::copy_validates_source`).
@@ -659,20 +651,23 @@ from. As the Reuse candidate it is judged as that build
   none of the source checks apply there.
 - *A copy is evidence of its build only without an overlapping write to
   the copy's own relation* (`Store::overlapping_write`): another write
-  pending, whenever it was granted (no request id shows it was abandoned),
-  or confirmed at the copy's epoch or later (one that overwrote the copy
-  before its confirmation can report the epoch the copy read), or at an
-  unknown one. This holds for the copy's reuse by its own Target relation,
-  its selection as another copy's source and a read through it by another
-  node. A refused Result copy may be copied again, so while a write that is
-  never confirmed stays pending, its relation is copied on each submit
-  instead of reused: a cost in copies, never in rows.
+  counts unless the write order shows it confirmed before the copy was
+  granted (or, for a recorded outcome, which has no grant, it reported an
+  epoch before the copy's). One granted after the copy finished that
+  reports an earlier epoch still wrote last. This holds for the copy's
+  reuse by its own Target relation, its selection as another copy's
+  source and a read through it by another node. A refused Result copy may
+  be copied again, so while a write that is never confirmed stays pending,
+  its relation is copied on each submit instead of reused: a cost in
+  copies, never in rows.
 - *A source with an overlapping write is not copied from.* The Result copy
   search passes over a candidate, ordinary or a copy, whose relation's
   current state is no longer the execution it selected (replaced since the
   lookup: a grant would name the selected execution's epoch over other
-  rows), or which another write to its relation, pending or confirmed at its
-  epoch or later, may have overwritten (except on DuckDB, as above). A decision
+  rows), or which another write to its relation may have overwritten, by
+  the same rule (except on DuckDB, as above). The same rule makes an
+  ordinary build overwritten by a later write with an earlier epoch no
+  copy source. A decision
   that only reports the candidate as its equivalent (the chain limit, a kind
   not copied on submit) still does.
 - *It is reused only over the inputs that build read*, each by name or as

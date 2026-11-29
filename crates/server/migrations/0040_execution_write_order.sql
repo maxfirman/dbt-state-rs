@@ -1,28 +1,28 @@
--- Copies (#271): the order in which writes to a relation became known to
--- the server, as transaction visibility, so a copy's held build can be told
--- from another write that may have supplied the copy's rows instead.
+-- Copies (#271): the order in which the server learned of each write, so a
+-- copy's held build can be told from another write that may have supplied
+-- the copy's rows instead. A client's epochs do not order overlapping
+-- writes; the server's own order does.
 --
--- `inserted_pending`: the row was written by a submit or registration the
--- client confirms later (true), or as a confirmed outcome by
--- RecordExecutions (false). A recorded outcome can describe an older write
--- whenever it arrives, so only its epoch places it.
--- `inserted_xid`, `confirmed_xid`: the transactions that inserted and
--- confirmed the row (a recorded outcome: both its insert).
--- `grant_snapshot`: for a pending row, the snapshot its grant was decided
--- in. A write confirmed before it was visible there finished before this
--- row's client was told to write.
--- `confirm_snapshot`: the snapshot its confirmation was decided in. A write
--- inserted after it was not visible there: its client was told to write
--- after this copy's client had read its source.
+-- `write_order` holds one counter per organization. Every grant (a pending
+-- submit or registration), recorded outcome (RecordExecutions) and
+-- confirmation takes the next value in the same statement that writes it.
+-- The row lock serializes those statements, so the order is commit order
+-- within the organization, and it is plain data a dump and restore keeps.
 --
--- Read by `Store::source_overwritten` only. Rows written before this
--- migration keep NULL: an insert or confirmation then was before every
--- snapshot recorded since, and a snapshot then is unknown. No backfill.
+-- `granted_seq`: when the row was granted or recorded.
+-- `confirmed_seq`: when it was confirmed (a recorded outcome: when it was
+-- recorded).
+-- `inserted_pending`: granted pending (true), or recorded already confirmed
+-- (false). A recorded outcome can describe an older write, so its record
+-- does not show when it wrote.
+--
+-- Read by `Store::source_overwritten` and `Store::overlapping_write` only.
+-- A row without a value has no known order and is never ruled out by it.
+CREATE TABLE write_order (
+    org_id TEXT PRIMARY KEY,
+    seq BIGINT NOT NULL
+);
 ALTER TABLE executions
     ADD COLUMN inserted_pending BOOLEAN,
-    ADD COLUMN inserted_xid xid8,
-    ADD COLUMN confirmed_xid xid8,
-    ADD COLUMN grant_snapshot pg_snapshot,
-    ADD COLUMN confirm_snapshot pg_snapshot;
--- Set after the column exists, so rows written before keep NULL.
-ALTER TABLE executions ALTER COLUMN inserted_xid SET DEFAULT pg_current_xact_id();
+    ADD COLUMN granted_seq BIGINT,
+    ADD COLUMN confirmed_seq BIGINT;

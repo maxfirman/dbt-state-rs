@@ -583,6 +583,13 @@ impl Store {
                 .unwrap_or_default();
         sqlx::query(
             r#"
+            -- The next value of the organization's write order (#271,
+            -- migration 0040).
+            WITH next_write AS (
+                INSERT INTO write_order (org_id, seq) VALUES ($1, 1)
+                ON CONFLICT (org_id) DO UPDATE SET seq = write_order.seq + 1
+                RETURNING seq
+            )
             INSERT INTO executions (
                 org_id, target_table, execution_type, node_hash, node_body_hash,
                 node_configs_hash, node_contract_hash, node_unique_id, table_namespace,
@@ -592,16 +599,12 @@ impl Store {
                 execution_runtime_ms, execution_results, confirmed_at, clone_source_inputs,
                 node_profile_name, node_project_name, node_target_name, display_submitted_at_ms, node_macros_hash, direct_copy_provenance, submit_copy_provenance, analyzed_copy_proof, producer_revision,
                 data_test_key, clone_source_execution_id, principal_id, node_binding_hash,
-                fallback_input_tables, inserted_pending, grant_snapshot, confirmed_xid,
-                confirm_snapshot
+                fallback_input_tables, inserted_pending, granted_seq, confirmed_seq
             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,
                       $21,$22,$23,$24,CASE WHEN $25 THEN now() END,$26,$27,$28,$29,$30,$31,$32,$33,$34,
                       $35,$36,$37,$38,$39,$40, NOT $25,
-                      -- The order this write became known in (#271,
-                      -- migration 0040): its grant, or its recorded outcome.
-                      CASE WHEN NOT $25 THEN pg_current_snapshot() END,
-                      CASE WHEN $25 THEN pg_current_xact_id() END,
-                      CASE WHEN $25 THEN pg_current_snapshot() END)
+                      (SELECT seq FROM next_write),
+                      CASE WHEN $25 THEN (SELECT seq FROM next_write) END)
             "#,
         )
         .bind(&e.org_id)
@@ -694,7 +697,11 @@ impl Store {
         // Transition pending→confirmed, writing the outcome exactly once.
         let affected = sqlx::query(
             r#"
-            WITH frozen_sources AS (
+            WITH next_write AS (
+                INSERT INTO write_order (org_id, seq) VALUES ($1, 1)
+                ON CONFLICT (org_id) DO UPDATE SET seq = write_order.seq + 1
+                RETURNING seq
+            ), frozen_sources AS (
                 SELECT pending_copy.id, proof.kind,
                     current_source.last_modified_epoch AS source_epoch,
                     EXISTS (
@@ -760,10 +767,8 @@ impl Store {
                 fallback_input_tables = NULL,
                 clone_source_inputs = CASE WHEN $7 THEN NULL ELSE clone_source_inputs END,
                 clone_source_execution_id = CASE WHEN $7 THEN NULL ELSE clone_source_execution_id END,
-                -- The order this confirmation became known in (#271,
-                -- migration 0040).
-                confirmed_xid = pg_current_xact_id(),
-                confirm_snapshot = pg_current_snapshot(),
+                -- When this confirmation was learned (#271, migration 0040).
+                confirmed_seq = (SELECT seq FROM next_write),
                 -- A registered Databricks copy must still refer to the same
                 -- current physical source at publication. A raced source write
                 -- invalidates adoption evidence, without inventing a hosted

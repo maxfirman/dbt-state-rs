@@ -446,18 +446,3 @@ pub async fn forget_copy_source_execution(db: &impl Db, target: &str) -> u64 {
         .update(db, "clone_source_execution_id = NULL", &[])
         .await
 }
-
-/// Every `executions` row as migration 0040 leaves a row written before it
-/// (#271): no write order (insert or confirmation transactions, grant or
-/// confirmation snapshots) and no record of whether it was written pending.
-/// Rows written after this call get the order again: an in-place upgrade.
-pub async fn forget_write_order(db: &impl Db) -> u64 {
-    Rows::All
-        .update(
-            db,
-            "inserted_pending = NULL, inserted_xid = NULL, confirmed_xid = NULL, \
-             grant_snapshot = NULL, confirm_snapshot = NULL",
-            &[],
-        )
-        .await
-}

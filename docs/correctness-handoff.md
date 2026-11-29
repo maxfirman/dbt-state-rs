@@ -193,12 +193,13 @@ Do not weaken these without new evidence.
   no later than its confirmation, as the client's metadata epoch is, and no
   write to the source is pending; it is unknown when another write to the
   source may have come between the build and the copy's read, by the
-  server's transaction order (granted before the copy confirmed, not
-  confirmed before the build was granted, not completed at an epoch after
-  the copy's), or is a recorded outcome at an epoch between the build's and
-  the copy's. A build granted before migration 0040 places writes settled
-  before the upgrade by an epoch before both; one that completed at an
-  earlier epoch while overlapping such a build cannot be found (open).
+  server's per-organization write order (granted before the copy
+  confirmed, not confirmed before the build was granted, not completed at
+  an epoch after the copy's), or is an outcome recorded after the build
+  was granted at an epoch between the build's and the copy's. An ordinary
+  build's own reuse still follows the epochs alone: one overwritten by a
+  later write that reports an earlier epoch stays current (open; copies
+  and copy sources follow the write order).
   DuckDB is exempt: its client validates the source in the copy's
   transaction. A copy whose own relation has another write pending or at
   its epoch or later is not reused, copied from, or read as its build, and
