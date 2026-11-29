@@ -191,20 +191,24 @@ Do not weaken these without new evidence.
   [ADR 0007](adr/0007-lag-tolerance-and-upstream-producers.md#client-requested-copies)).
   Registration records the source build when the request's source epoch is
   no later than its confirmation, as the client's metadata epoch is, and no
-  write to the source is pending; it is unknown when another write to the
-  source is pending at the copy's confirmation, or is confirmed at an epoch
-  from the build's through the copy's, whenever its record arrives (equal
-  epochs cannot tell writers apart; an older or later write is no overlap).
-  A copy whose own relation has another write at its epoch or later (or one
-  pending) is not reused, copied from, or read as its build. On Snowflake each reference must bind as that
+  write to the source is pending; it is unknown while another write to the
+  source that was pending at the copy's confirmation stays pending or once
+  it completes no later than the copy, or when one is confirmed at an epoch
+  between the build's and the copy's, whenever its record arrives (equal
+  epochs cannot tell writers apart; a write after the copy is no overlap).
+  DuckDB is exempt: its client validates the source in the copy's
+  transaction. A copy whose own relation has another write pending or at
+  its epoch or later is not reused, copied from, or read as its build, and
+  a source with such a write is not copied from. On Snowflake each reference must bind as that
   build's, for every kind (two dev copies that traded places rebuild). A
   copy without a recorded build (registered before migration 0029, or over
   an overlapping write) rebuilds once over upstreams. Regressions:
   `register_clone_inputs.rs`.
   **Open:** hosted behavior for these overlapping-write interleavings is
-  uncaptured. A copy's own reuse ignores a write still pending from before
-  the copy (as for an ordinary build), and so does a read of an ordinary
-  relation. Whether hosted reuses a copy whose
+  uncaptured. A write that is never confirmed keeps its relation's copies
+  unproven: copies of its source rebuild once, and a Result copy into it is
+  copied again on each submit instead of reused. An ordinary build's own
+  reuse still ignores pending writes. Whether hosted reuses a copy whose
   source's upstream changed
   between the source build and the copy (this server rebuilds it: the
   copy's rows predate the change; `register_clone_inputs.rs::a_copy_is_judged_against_the_inputs_of_the_build_it_holds`,

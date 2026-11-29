@@ -622,41 +622,43 @@ from. As the Reuse candidate it is judged as that build
   no later than the current build's confirmation does not show which build
   wrote it when another write overlapped: a build submitted earlier can
   confirm after a later one overwrote the relation, and two writers can
-  report one epoch. So the copy has no known build when another write to
-  the source may have come between the build and the copy's completion:
-  - one pending while the copy is registered or confirmed
-    (`CopySourceBuild::pending_write`, `Store::confirm`; only then can a
-    pending write be seen);
-  - one confirmed at an epoch from the build's through the copy's, both
-    included, or at an unknown epoch (`Store::source_overwritten`). This is
-    read whenever the build is relied on (`Store::held_build`, Stand-ins),
-    so a record of that write delivered after the copy's confirmation
-    counts as one delivered before. A write strictly older than the build,
-    or after the copy completed, is no overlap, whatever its row id or
-    delivery order ([Physical completion ordering](#physical-completion-ordering-and-unknown-epochs)).
+  report one epoch. Whenever the build is relied on (`Store::held_build`,
+  Stand-ins), another write to the source counts against it
+  (`Store::source_overwritten`) when it is:
+  - confirmed at an epoch between the build's and the copy's, both
+    included, or at an unknown epoch. When the copy reports an epoch before
+    its build the interval spans both, so a conflict at either still counts;
+  - pending when the copy confirmed (`executions.clone_source_pending_writes`,
+    migration 0040: only then can it be seen) and still pending, or since
+    completed at an epoch no later than the copy's. It overlapped the
+    build, so an epoch before the build does not show it wrote first.
 
-  This is the barrier Databricks direct registrations use: a submission
-  cannot show which pending write completes last, so a source with an
-  abandoned pending write gives its RegisterClone copies no known build,
-  and each rebuilds once.
+  Its epoch decides, not the order its record arrives in: a write that
+  completed after the copy, or was submitted after it confirmed, is none
+  ([Physical completion ordering](#physical-completion-ordering-and-unknown-epochs)).
+  A copy registered while a write to its source is pending, or confirmed
+  while one is, is therefore resolved once that write completes. One never
+  confirmed leaves its copies without a known build, and each rebuilds
+  once.
+- *DuckDB's client proves the build it copied.* It checks the source's
+  evidence against the epoch the server required in the transaction that
+  reads its rows, and builds otherwise (`Warehouse::copy_validates_source`).
+  Another write to a DuckDB source cannot have supplied the copy's rows, so
+  none of the source checks apply there.
 - *A copy is evidence of its build only without an overlapping write to
   the copy's own relation* (`Store::overlapping_write`): another write
-  confirmed at the copy's epoch or later (one that overwrote the copy
+  pending, whenever it was granted (no request id shows it was abandoned),
+  or confirmed at the copy's epoch or later (one that overwrote the copy
   before its confirmation can report the epoch the copy read), or at an
-  unknown epoch, or pending. Which pending writes count depends on who
-  relies on the copy:
-  - a read through it by another node (a Stand-in, for a downstream copy or
-    a data-test key) and its selection as the source of another copy count
-    every pending write: refusing costs that reader one rebuild or another
-    source;
-  - its reuse by its own Target relation counts only one submitted after
-    the copy, as for an ordinary build's Target relation as built. A
-    refused copy is copied again, so a write abandoned before the copy
-    would refuse every later copy into the relation.
-
-  An ordinary build selected as a copy source is passed over when another
-  write is confirmed at its epoch (or at an unknown one): the epochs do not
-  show which rows its relation holds.
+  unknown one. This holds for the copy's reuse by its own Target relation,
+  its selection as another copy's source and a read through it by another
+  node. A refused Result copy may be copied again, so while a write that is
+  never confirmed stays pending, its relation is copied on each submit
+  instead of reused: a cost in copies, never in rows.
+- *A source with an overlapping write is not copied from.* The Result copy
+  search passes over a candidate, ordinary or a copy, while another write to
+  its relation is pending or confirmed at its epoch or later (except on
+  DuckDB, as above): a copy of it could hold that write's rows.
 - *It is reused only over the inputs that build read*, each by name or as
   its Stand-in at the exact recorded epoch, with each reference binding as
   that build's did, for every kind (`copy_search::reads_as_recorded`,
@@ -669,8 +671,8 @@ from. As the Reuse candidate it is judged as that build
   rebuild's Explain anchor, with the inputs its build recorded, as named
   there: a build that read other inputs or bound them otherwise, or a copy
   without a recorded build (registered before migration 0029, a broken
-  chain, an overlapping write to its source), or a read through a copy with
-  an overlapping write to it. The rebuild has the generic rebuild
+  chain, an overlapping write to its source), or a copy with an
+  overlapping write to its own relation. The rebuild has the generic rebuild
   description. Its codes are 6 / 6, as hosted, unless the Result copy
   search finds an equivalent under another name that read the submit's
   inputs: a kind the Warehouse does not copy on submit then reports it

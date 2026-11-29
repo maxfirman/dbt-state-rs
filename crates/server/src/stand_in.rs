@@ -20,7 +20,7 @@
 //! [`stand_in`] is pure; [`input_reads`] reads the copies and their sources.
 
 use crate::execution::{self, ExecutionEvidence};
-use crate::store::{ExecutionRow, InputTable, PendingWrites, Producer, Store};
+use crate::store::{ExecutionRow, InputTable, Producer, Store};
 use std::collections::HashMap;
 
 /// `read`, an input as the submit reports it, read as the build its
@@ -99,13 +99,7 @@ pub(crate) async fn input_reads(
         // rows unknown (#271): an earlier writer can still be pending, or
         // report the epoch the copy reported.
         let copy = match copy {
-            Some((copy, _))
-                if store
-                    .overlapping_write(&evidence.org_id, copy, PendingWrites::Any)
-                    .await? =>
-            {
-                None
-            }
+            Some((copy, _)) if store.overlapping_write(&evidence.org_id, copy).await? => None,
             copy => copy,
         };
         let stand_in = match copy {

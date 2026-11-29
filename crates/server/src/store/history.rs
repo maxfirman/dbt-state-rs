@@ -658,49 +658,34 @@ impl Store {
             .fetch_optional(&self.pool)
             .await?;
         // Corrupt recorded evidence on the source row fails the lookup.
-        let Some(build) = row
+        Ok(row
             .filter(|row| row.last_modified_epoch.is_some() && !row.target_table.is_empty())
             .map(|r| r.into_checked(true))
             .transpose()?
-            .map(CopySourceBuild::of)
-        else {
-            return Ok(None);
-        };
-        let pending_write = self
-            .has_pending_write(org_id, source_table, table_namespace, dialect)
-            .await?;
-        Ok(Some(CopySourceBuild {
-            pending_write,
-            ..build
-        }))
+            .map(CopySourceBuild::of))
     }
 
     /// Whether a write other than `row` to `row`'s Target relation, in its
-    /// physical scope, may have come after it (#271): one confirmed at an
-    /// epoch not earlier than `row`'s (equal epochs cannot tell the writers
-    /// apart), or at an unknown one, or a pending one as `pending` counts
-    /// them. `row` with an unknown epoch proves nothing.
+    /// physical scope, may have come after it (#271): one pending (nothing
+    /// shows when it will write, and no request id shows it was abandoned),
+    /// or one confirmed at an epoch not earlier than `row`'s (equal epochs
+    /// cannot tell the writers apart), or at an unknown one. `row` with an
+    /// unknown epoch proves nothing.
     pub(crate) async fn overlapping_write(
         &self,
         org_id: &str,
         row: &ExecutionRow,
-        pending: PendingWrites,
     ) -> sqlx::Result<bool> {
         let Some(epoch) = row.last_modified_epoch else {
             return Ok(true);
         };
-        let pending = match pending {
-            PendingWrites::Any => "status = 'pending'",
-            PendingWrites::SubmittedAfter => "(status = 'pending' AND id > $2)",
-            PendingWrites::Ignored => "false",
-        };
-        sqlx::query_scalar(&format!(
+        sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM executions WHERE org_id = $1 AND id <> $2 \
              AND warehouse_family = $3 AND physical_target_key = $4 \
              AND NULLIF(table_namespace, '') IS NOT DISTINCT FROM $5 \
-             AND ({pending} OR (status = 'confirmed' \
-                  AND (last_modified_epoch IS NULL OR last_modified_epoch >= $6))))"
-        ))
+             AND (status = 'pending' OR last_modified_epoch IS NULL \
+                  OR last_modified_epoch >= $6))",
+        )
         .bind(org_id)
         .bind(row.id)
         .bind(warehouse_family(&row.dialect))
@@ -716,20 +701,38 @@ impl Store {
         .await
     }
 
-    /// Whether another confirmed write to `source`'s Target relation may
-    /// have come between `source`'s build and `copy`'s completion, so the
-    /// copy may hold its rows instead (#271): one at an epoch from
-    /// `source`'s through `copy`'s, both included, or at an unknown epoch.
-    /// A write before the build or after the copy completed is none. Read
-    /// whenever the copy's build is relied on, so the answer does not
-    /// depend on whether that write's record arrived before or after the
-    /// copy's confirmation.
+    /// Whether another write to `source`'s Target relation may have come
+    /// between `source`'s build and `copy`'s completion, so the copy may hold
+    /// its rows instead (#271):
+    ///
+    /// - one confirmed at an epoch from `source`'s through `copy`'s, both
+    ///   included, or at an unknown epoch;
+    /// - one pending when the copy confirmed (`clone_source_pending_writes`)
+    ///   that is still pending, or completed at an epoch no later than the
+    ///   copy's. It overlapped the build's confirmation, so an epoch before
+    ///   the build does not show it wrote first: a build submitted earlier
+    ///   can confirm after a later one overwrote the relation.
+    ///
+    /// A write before the build that was not pending at the copy's
+    /// confirmation, one after the copy completed, or one submitted after
+    /// the copy confirmed is none. When the
+    /// epochs put the copy before its build, the window spans both, so a
+    /// write at either epoch still counts. Read whenever the
+    /// copy's build is relied on, so the answer does not depend on the
+    /// order in which the writes' records arrive.
+    ///
+    /// A Warehouse whose client checks the source's evidence in the
+    /// transaction that reads its rows (`Warehouse::copy_validates_source`:
+    /// DuckDB) proves the copy read the build at the required epoch: none.
     pub(crate) async fn source_overwritten(
         &self,
         org_id: &str,
         copy: &ExecutionRow,
         source: &ExecutionRow,
     ) -> sqlx::Result<bool> {
+        if Warehouse::from_dialect(&copy.dialect).copy_validates_source() {
+            return Ok(false);
+        }
         let (Some(built), Some(copied)) = (source.last_modified_epoch, copy.last_modified_epoch)
         else {
             return Ok(true);
@@ -738,8 +741,11 @@ impl Store {
             "SELECT EXISTS (SELECT 1 FROM executions WHERE org_id = $1 AND id <> $2 \
              AND warehouse_family = $3 AND physical_target_key = $4 \
              AND NULLIF(table_namespace, '') IS NOT DISTINCT FROM $5 \
-             AND status = 'confirmed' \
-             AND (last_modified_epoch IS NULL OR last_modified_epoch BETWEEN $6 AND $7))",
+             AND ((status = 'confirmed' \
+                   AND (last_modified_epoch IS NULL \
+                        OR last_modified_epoch BETWEEN LEAST($6, $7) AND GREATEST($6, $7))) \
+                  OR (id = ANY($8) AND (status = 'pending' OR last_modified_epoch IS NULL \
+                      OR last_modified_epoch <= GREATEST($6, $7)))))",
         )
         .bind(org_id)
         .bind(source.id)
@@ -753,47 +759,10 @@ impl Store {
         ))
         .bind(built)
         .bind(copied)
+        .bind(&copy.clone_source_pending_writes)
         .fetch_one(&self.pool)
         .await
     }
-
-    /// Whether a write to `target` in its physical scope is pending: one
-    /// submitted and not yet confirmed. Until it confirms, which build the
-    /// relation holds is ambiguous: it may have written before the current
-    /// build confirmed (#271).
-    async fn has_pending_write(
-        &self,
-        org_id: &str,
-        target: &str,
-        table_namespace: Option<&str>,
-        dialect: &str,
-    ) -> sqlx::Result<bool> {
-        sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM executions WHERE org_id = $1 AND status = 'pending' \
-             AND warehouse_family = $2 \
-             AND NULLIF(table_namespace, '') IS NOT DISTINCT FROM $3 \
-             AND physical_target_key = $4)",
-        )
-        .bind(org_id)
-        .bind(warehouse_family(dialect))
-        .bind(crate::execution::non_blank_namespace(table_namespace))
-        .bind(Warehouse::physical_scope_key(dialect, target))
-        .fetch_one(&self.pool)
-        .await
-    }
-}
-
-/// Which pending writes [`Store::overlapping_write`] counts as possibly
-/// after the row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PendingWrites {
-    /// Every one: none shows when it will write.
-    Any,
-    /// Only those submitted after the row (a higher id: rows are inserted
-    /// at submit).
-    SubmittedAfter,
-    /// None.
-    Ignored,
 }
 
 /// The current build a DuckDB incremental copy is made from
@@ -824,10 +793,6 @@ pub struct CopySourceBuild {
     /// the copy, while unchanged, as this build (#200).
     pub execution_id: i64,
     pub last_modified_epoch: Option<i64>,
-    /// A write to the source relation was pending when it was read: the
-    /// relation may hold that write's rows, so the copy records no build it
-    /// holds (#271).
-    pub pending_write: bool,
 }
 
 impl CopySourceBuild {
@@ -849,7 +814,6 @@ impl CopySourceBuild {
             input_names,
             execution_id: source.id,
             last_modified_epoch: source.last_modified_epoch,
-            pending_write: false,
         }
     }
 }

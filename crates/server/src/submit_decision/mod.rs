@@ -1305,18 +1305,15 @@ async fn revalidate_copy_candidate(
 
 /// Whether another write to `copy`'s own Target relation may have come
 /// after it, so the relation may not hold the copy's rows (#271): one
-/// confirmed at the copy's epoch or later (a writer that overwrote the copy
-/// before its confirmation can report the epoch the copy read), or at an
-/// unknown one, or pending and submitted after the copy. A write still
-/// pending from before the copy is not counted: as for an ordinary build's
-/// Target relation as built, and because a refused copy is copied again,
-/// so an abandoned write would refuse every later copy. A read of the
-/// relation by another node counts every pending write
-/// (`stand_in::input_reads`).
+/// pending, whenever it was submitted (no request id shows it was
+/// abandoned), or one confirmed at the copy's epoch or later (a writer that
+/// overwrote the copy before its confirmation can report the epoch the copy
+/// read), or at an unknown one ([`Store::overlapping_write`]). A refused
+/// Result copy may be copied again: while a write that is never confirmed
+/// stays pending, the relation is copied on each submit instead of reused,
+/// which costs a copy, never wrong rows.
 async fn copy_overwritten(store: &Store, org_id: &str, copy: &ExecutionRow) -> sqlx::Result<bool> {
-    store
-        .overlapping_write(org_id, copy, crate::store::PendingWrites::SubmittedAfter)
-        .await
+    store.overlapping_write(org_id, copy).await
 }
 
 /// A client-requested copy the decision judged ([`judge_registered_copy`]):
@@ -1533,16 +1530,13 @@ async fn result_copy_fallback(
                 break;
             };
             // A source whose relation another write may have overwritten
-            // since it was written holds unknown rows: a copy when any
-            // other write to it is pending or confirmed at its epoch or
-            // later, an ordinary build when one is confirmed at its epoch
-            // (#271).
-            let pending = if source.clone_source_table.is_some() {
-                crate::store::PendingWrites::Any
-            } else {
-                crate::store::PendingWrites::Ignored
-            };
-            if store.overlapping_write(org_id, &source, pending).await? {
+            // since it was written holds unknown rows: one pending, or one
+            // confirmed at its epoch or later (#271). A client that checks
+            // the source in the transaction that reads it falls back to a
+            // build instead (`Warehouse::copy_validates_source`).
+            if !Warehouse::from_dialect(&req.dialect).copy_validates_source()
+                && store.overlapping_write(org_id, &source).await?
+            {
                 continue;
             }
             // A copy is judged by the build it holds; one whose build cannot

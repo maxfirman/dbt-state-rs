@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
 mod history;
-pub(crate) use history::PendingWrites;
 pub(crate) use history::{warehouse_family, QueryDiagnosticNamespaces, QueryDiagnosticReference};
 pub use history::{CopySource, CopySourceBuild};
 
@@ -210,6 +209,10 @@ pub struct ExecutionRow {
     /// it was made from. A data test reads the copy, while unchanged since
     /// the copy, as that build (`data_test_history`).
     pub clone_source_execution_id: Option<i64>,
+    /// Migration 0040: the writes to the copy's source relation still
+    /// pending when the copy confirmed (#271, `Store::source_overwritten`).
+    /// Empty for every other row.
+    pub clone_source_pending_writes: Vec<i64>,
     /// A Snowflake data test's versioned history key (#200); `None` on every
     /// other row and on data tests recorded before the key, which never match.
     pub data_test_key: Option<String>,
@@ -288,7 +291,7 @@ impl ExecutionRow {
         values_hash, dialect, table_namespace, node_unique_id, last_modified_epoch, \
         execution_runtime_ms, execution_results, input_tables, status, request_id, \
         clone_source_table, clone_source_inputs, display_submitted_at_ms, direct_copy_provenance, submit_copy_provenance, analyzed_copy_proof, producer_revision, \
-        clone_source_execution_id, data_test_key, node_binding_hash, \
+        clone_source_execution_id, clone_source_pending_writes, data_test_key, node_binding_hash, \
         (extract(epoch from confirmed_at) * 1000)::bigint AS confirmed_at_ms";
 
     /// Decode the stored encodings of the recorded inputs (JSONB) and cached
@@ -376,6 +379,9 @@ impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for ExecutionRow {
                 .try_get::<Option<serde_json::Value>, _>("clone_source_inputs")?
                 .and_then(|v| serde_json::from_value(v).ok()),
             clone_source_execution_id: row.try_get("clone_source_execution_id")?,
+            clone_source_pending_writes: row
+                .try_get::<Option<Vec<i64>>, _>("clone_source_pending_writes")?
+                .unwrap_or_default(),
             data_test_key: row.try_get("data_test_key")?,
             confirmed_at_ms: row.try_get("confirmed_at_ms")?,
             display_submitted_at_ms: row.try_get("display_submitted_at_ms")?,
@@ -754,34 +760,26 @@ impl Store {
                     ELSE input_tables END,
                 fallback_input_tables = NULL,
                 clone_source_inputs = CASE WHEN $7 THEN NULL ELSE clone_source_inputs END,
-                clone_source_execution_id = CASE
-                    WHEN $7 THEN NULL
-                    -- A client-requested copy holds the build it recorded
-                    -- only while no other write to that build's Target
-                    -- relation may have come between (#271): none pending
-                    -- (only now can a pending write be seen), none confirmed
-                    -- from the build's epoch through the copy's. The same
-                    -- confirmed window is read again wherever the build is
-                    -- relied on (`Store::source_overwritten`), so a record
-                    -- delivered after this confirmation counts too.
-                    WHEN node_sql_hash IS NULL AND clone_source_execution_id IS NOT NULL
-                        AND EXISTS (
-                            SELECT 1 FROM executions held
-                            JOIN executions other
-                              ON other.org_id = held.org_id
-                             AND other.warehouse_family = held.warehouse_family
-                             AND NULLIF(other.table_namespace, '') IS NOT DISTINCT FROM NULLIF(held.table_namespace, '')
-                             AND other.physical_target_key = held.physical_target_key
-                             AND other.id <> held.id
-                             AND (other.status = 'pending'
-                                  OR other.last_modified_epoch IS NULL
-                                  OR held.last_modified_epoch IS NULL
-                                  OR other.last_modified_epoch
-                                     BETWEEN held.last_modified_epoch AND $3::bigint)
-                            WHERE held.org_id = executions.org_id
-                              AND held.id = executions.clone_source_execution_id
-                        ) THEN NULL
-                    ELSE clone_source_execution_id END,
+                clone_source_execution_id = CASE WHEN $7 THEN NULL ELSE clone_source_execution_id END,
+                -- The writes to the source still pending now: each may have
+                -- written the source before the copy read it. Only now can
+                -- they be seen; their epochs, once known, decide
+                -- (`Store::source_overwritten`, #271).
+                clone_source_pending_writes = CASE
+                    WHEN $7 OR clone_source_execution_id IS NULL THEN NULL
+                    ELSE (
+                        SELECT array_agg(other.id ORDER BY other.id)
+                        FROM executions held
+                        JOIN executions other
+                          ON other.org_id = held.org_id
+                         AND other.warehouse_family = held.warehouse_family
+                         AND NULLIF(other.table_namespace, '') IS NOT DISTINCT FROM NULLIF(held.table_namespace, '')
+                         AND other.physical_target_key = held.physical_target_key
+                         AND other.id <> held.id
+                         AND other.status = 'pending'
+                        WHERE held.org_id = executions.org_id
+                          AND held.id = executions.clone_source_execution_id
+                    ) END,
                 -- A registered Databricks copy must still refer to the same
                 -- current physical source at publication. A raced source write
                 -- invalidates adoption evidence, without inventing a hosted

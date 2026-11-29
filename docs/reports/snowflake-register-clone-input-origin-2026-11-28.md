@@ -152,13 +152,15 @@ first post-copy submit / after the rerun / Reference.
 1. Registration records the build the copy holds
    (`clone_source_execution_id`) when the request's source epoch is no
    later than that build's confirmation (or absent), unless a write to the
-   source is pending at registration or confirmation, or is confirmed at an
-   epoch from the build's through the copy's, whenever its record arrives
-   (reviews of PR #279: an earlier build can confirm after a later one
-   overwrote the relation, both can report one epoch, and a record can
-   arrive after the copy confirms). A copy whose own relation has another
-   write at its epoch or later is not reused, copied from, or read as its
-   build. Before, only an equal
+   source pending at the copy's confirmation has not completed after the
+   copy, or one is confirmed at an epoch between the build's and the
+   copy's, whenever its record arrives (reviews of PR #279: an earlier
+   build can confirm after a later one overwrote the relation, both can
+   report one epoch, and a record can arrive after the copy confirms).
+   DuckDB's transaction-validated copies keep their build. A copy whose own
+   relation has another write pending or at its epoch or later is not
+   reused, copied from, or read as its build, and a source with such a
+   write is not copied from. Before, only an equal
    epoch recorded it, so none of these copies did. A DuckDB incremental
    copy records the build at the exact epoch it already required.
 2. As the Reuse candidate, the copy is judged as that build
@@ -181,7 +183,10 @@ and the copy, a copy without source ancestry, inputs that traded places
 source writes at one epoch in both grant orders, a late record of an older
 build (the positive control), a write overwriting an upstream copy before
 it confirms, an overwritten copy as its own Reuse candidate and as a copy
-source, and a late source record in both delivery orders.
+source, a late source record in both delivery orders, a pending
+destination write in both grant orders, a chain over a source with a
+pending writer, a source write after the copy in both delivery orders,
+reversed copy epochs, and a DuckDB transaction-validated copy.
 
 ## Reproduce
 

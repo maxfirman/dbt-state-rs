@@ -804,6 +804,15 @@ impl Warehouse {
         name.to_owned()
     }
 
+    /// Whether the Warehouse's client proves which build a Result copy read:
+    /// DuckDB's checks the source's evidence against the epoch the server
+    /// required in the transaction that reads its rows, and falls back to a
+    /// build otherwise (`integrations/duckdb` `result_copy.py`, #271). Another
+    /// write to the source then cannot have supplied the copy's rows.
+    pub(crate) fn copy_validates_source(self) -> bool {
+        self == Self::DuckDb
+    }
+
     /// Whether the namespace logic identity abstracts physical schemas, so
     /// the same model can be reused across environments.
     pub fn supports_namespace_reuse(self) -> bool {

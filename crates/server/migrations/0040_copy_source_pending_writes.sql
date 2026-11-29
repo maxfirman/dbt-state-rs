@@ -1,0 +1,12 @@
+-- Copies (#271): the writes to the copy's source relation that were still
+-- pending when the copy confirmed. Any of them may have written the source
+-- before the copy read it. Until one completes nothing shows when it wrote;
+-- once it completes, its epoch does (`Store::source_overwritten`): from the
+-- source build's epoch through the copy's it may have supplied the copy's
+-- rows, after the copy it did not. Recorded rather than resolved at Confirm,
+-- so a confirmation delivered later can still clear the copy.
+--
+-- NULL for a failed copy, for every other row and for every row recorded
+-- before this migration (no backfill: those copies keep the evidence they
+-- had).
+ALTER TABLE executions ADD COLUMN clone_source_pending_writes BIGINT[];
