@@ -849,6 +849,15 @@ impl Warehouse {
         matches!(self, Self::Snowflake)
     }
 
+    /// Whether this Warehouse's client checks a copy source's evidence
+    /// against the epoch the server required in the transaction that reads
+    /// its rows, and builds otherwise: DuckDB (`dbt_state_duckdb.result_copy`,
+    /// docs/duckdb.md). Another write to the source then cannot have
+    /// supplied the copy's rows (#271, `Store::copied_over_another_write`).
+    pub(crate) fn copy_validates_source(self) -> bool {
+        matches!(self, Self::DuckDb)
+    }
+
     pub fn has_volatile_sql<'a>(
         self,
         root: &str,

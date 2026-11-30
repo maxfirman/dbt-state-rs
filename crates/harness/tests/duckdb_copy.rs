@@ -39,6 +39,10 @@ async fn eligible_table_copy_confirms_then_skips_preserving_physical_inputs() {
                 .with(|req| req.tables.push(req.tables[0].clone())),
             _ => dev.clone().table("db._dbt_state.unresolved", None),
         };
+        // Each probe's build is left pending, so it targets a relation of
+        // its own: a pending write to the destination would leave a copy
+        // into it unproven (#271).
+        let unsupported = unsupported.target(&format!("\"db\".\"dev\".\"probe{case}\""));
         assert_eq!(sc.verdict(unsupported).await, "ready_to_execute");
     }
     let clone = sc.expect_clone(dev.clone()).await;
@@ -187,4 +191,31 @@ async fn graph_copy_chain_supports_two_hops_and_rejects_a_third() {
         previous = target;
         sc.confirm(&id, duckdb_ctas_at(20 + step as i64 * 10)).await;
     }
+}
+
+/// DuckDB's client checks the source's evidence against the epoch the
+/// server required in the transaction that reads its rows (#271). A copy of
+/// A at source ordinal 20 that confirmed at 22 holds A, though another
+/// write B to the source completed at 21 meanwhile: had B written first,
+/// the client would have seen 21 and built instead. Dev reuses the copy.
+#[tokio::test]
+async fn a_transaction_validated_copy_keeps_its_source_build() {
+    let server = start_server().await;
+    let sc = Scenario::connect(&server).await;
+    sc.build_with(duckdb_model("prod"), duckdb_ctas_at(20))
+        .await;
+    let clone = sc.expect_clone(duckdb_model("dev")).await;
+    assert_eq!(clone.clone_required_last_modified_epoch, Some(20));
+    sc.build_with(
+        duckdb_model("prod")
+            .sql("select id, amount + 2 as amount from db.raw.input")
+            .allow_clones(false),
+        duckdb_ctas_at(21),
+    )
+    .await;
+    assert!(sc.confirm(&clone.request_id, duckdb_ctas_at(22)).await);
+    assert_eq!(
+        sc.verdict(duckdb_model("dev").table(DEV, Some(22))).await,
+        "skip_execution"
+    );
 }

@@ -94,6 +94,7 @@ fn skip_capture(execution_decision_id: &str, matched: i64) -> CaptureInput {
         query_dependencies: Vec::new(),
         execution_runtime_ms: None,
         matched_execution_id: Some(matched),
+        anchor_input_tables: None,
         freshness_tolerance_ms: None,
         build_age_ms: None,
         skip_rejection_reason: None,
@@ -155,7 +156,7 @@ async fn explain_anchor_is_the_complete_matched_execution() {
 }
 
 #[tokio::test]
-async fn explain_follows_the_selected_copy_when_its_source_is_rebuilt_during_lookup() {
+async fn a_source_rebuilt_during_lookup_is_passed_over_and_explain_follows_the_copied_build() {
     let server = support::start_server().await;
     let sc = Scenario::connect(&server).await.org(ORG);
 
@@ -174,11 +175,15 @@ async fn explain_follows_the_selected_copy_when_its_source_is_rebuilt_during_loo
         .await
         .expect("confirmed replacement");
     support::fault::replace_source_after_candidate_lookup(&server, replacement.id).await;
+    // QA's relation now holds the replacement, not the copy the lookup
+    // selected: a grant from QA would name the copy's epoch over the
+    // replacement's rows, so QA is passed over and PROD's build is copied
+    // (#271).
     let copy = sc
         .expect_clone(environment_model("prod").target(dev_target))
         .await;
-    assert_eq!(copy.clone_source, qa_target);
-    assert_eq!(copy.clone_required_last_modified_epoch, Some(2_000));
+    assert_eq!(copy.clone_source, environment_target("prod"));
+    assert_eq!(copy.clone_required_last_modified_epoch, Some(1_000));
 
     let id = copy.execution_decision_id.unwrap();
     let explain = sc.explain(&[&id]).await;
@@ -189,8 +194,8 @@ async fn explain_follows_the_selected_copy_when_its_source_is_rebuilt_during_loo
         format!("no updates since {dev_target} last executed")
     );
 
-    // QA's selected copy holds PROD's build. Recording QA's newer build
-    // would give the same badge here but would cite the wrong evidence.
+    // The copy holds PROD's build. Recording QA's replacement would give
+    // the same badge here but would cite the wrong evidence.
     let decisions = server
         .state
         .store

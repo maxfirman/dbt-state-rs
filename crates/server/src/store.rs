@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
 mod history;
-pub use history::CopySourceBuild;
 pub(crate) use history::{warehouse_family, QueryDiagnosticNamespaces, QueryDiagnosticReference};
+pub use history::{CopySource, CopySourceBuild};
 
 /// One upstream input table's freshness, as sent in SubmitEnrichedSQLRequest.tables,
 /// and the build that produced it when the decision recorded one.
@@ -209,6 +209,12 @@ pub struct ExecutionRow {
     /// it was made from. A data test reads the copy, while unchanged since
     /// the copy, as that build (`data_test_history`).
     pub clone_source_execution_id: Option<i64>,
+    /// Migration 0039 (#271): where the server granted and confirmed this
+    /// write in its write order (`execution_write_seq`). `granted_seq` is
+    /// `None` for a recorded outcome (RecordExecutions), which had no grant,
+    /// and both are `None` on rows written before the migration.
+    pub granted_seq: Option<i64>,
+    pub confirmed_seq: Option<i64>,
     /// A Snowflake data test's versioned history key (#200); `None` on every
     /// other row and on data tests recorded before the key, which never match.
     pub data_test_key: Option<String>,
@@ -288,6 +294,7 @@ impl ExecutionRow {
         execution_runtime_ms, execution_results, input_tables, status, request_id, \
         clone_source_table, clone_source_inputs, display_submitted_at_ms, direct_copy_provenance, submit_copy_provenance, analyzed_copy_proof, producer_revision, \
         clone_source_execution_id, data_test_key, node_binding_hash, \
+        granted_seq, confirmed_seq, \
         (extract(epoch from confirmed_at) * 1000)::bigint AS confirmed_at_ms";
 
     /// Decode the stored encodings of the recorded inputs (JSONB) and cached
@@ -375,6 +382,8 @@ impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for ExecutionRow {
                 .try_get::<Option<serde_json::Value>, _>("clone_source_inputs")?
                 .and_then(|v| serde_json::from_value(v).ok()),
             clone_source_execution_id: row.try_get("clone_source_execution_id")?,
+            granted_seq: row.try_get("granted_seq")?,
+            confirmed_seq: row.try_get("confirmed_seq")?,
             data_test_key: row.try_get("data_test_key")?,
             confirmed_at_ms: row.try_get("confirmed_at_ms")?,
             display_submitted_at_ms: row.try_get("display_submitted_at_ms")?,
@@ -592,10 +601,15 @@ impl Store {
                 execution_runtime_ms, execution_results, confirmed_at, clone_source_inputs,
                 node_profile_name, node_project_name, node_target_name, display_submitted_at_ms, node_macros_hash, direct_copy_provenance, submit_copy_provenance, analyzed_copy_proof, producer_revision,
                 data_test_key, clone_source_execution_id, principal_id, node_binding_hash,
-                fallback_input_tables
+                fallback_input_tables, granted_seq, confirmed_seq
             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,
                       $21,$22,$23,$24,CASE WHEN $25 THEN now() END,$26,$27,$28,$29,$30,$31,$32,$33,$34,
-                      $35,$36,$37,$38,$39,$40)
+                      $35,$36,$37,$38,$39,$40,
+                      -- The write order (#271, migration 0039): a pending row
+                      -- is granted now; a recorded outcome was received now,
+                      -- after its write ended, and had no grant.
+                      CASE WHEN $25 THEN NULL ELSE nextval('execution_write_seq') END,
+                      CASE WHEN $25 THEN nextval('execution_write_seq') END)
             "#,
         )
         .bind(&e.org_id)
@@ -754,6 +768,9 @@ impl Store {
                 fallback_input_tables = NULL,
                 clone_source_inputs = CASE WHEN $7 THEN NULL ELSE clone_source_inputs END,
                 clone_source_execution_id = CASE WHEN $7 THEN NULL ELSE clone_source_execution_id END,
+                -- When the client finished writing, in the write order
+                -- (#271, migration 0039).
+                confirmed_seq = nextval('execution_write_seq'),
                 -- A registered Databricks copy must still refer to the same
                 -- current physical source at publication. A raced source write
                 -- invalidates adoption evidence, without inventing a hosted
@@ -987,7 +1004,7 @@ impl Store {
                    freshness_tolerance_ms, build_age_ms, skip_rejection_reason,
                    unmatched_execution_id, reads_relation, query_dependencies, display_submitted_at_ms, template_comparison,
                    rendered_volatile_values, volatile_evaluation_requested,
-                   volatile_rerun_form,
+                   volatile_rerun_form, anchor_input_tables,
                    (SELECT jsonb_build_object(
                        'target_table', held.target_table,
                        'input_tables', held.input_tables
@@ -1106,6 +1123,10 @@ pub struct ExplainDecisionRow {
     /// Migration 0037: the captured form of a rerun refused for its
     /// volatile SQL (#211). NULL otherwise, and before the migration.
     pub volatile_rerun_form: Option<String>,
+    /// Migration 0038: the inputs the decision judged a client-requested
+    /// copy anchor with (#271). NULL for every other anchor, and before the
+    /// migration.
+    pub anchor_input_tables: Option<serde_json::Value>,
     /// The complete `executions` row `matched_execution_id` names, loaded by
     /// [`Store::fetch_explain_decisions`].
     #[sqlx(skip)]
@@ -1145,10 +1166,19 @@ impl ExplainDecisionRow {
     /// anchor-independent tree.
     pub fn anchor(&self) -> Option<ExecutionRow> {
         let mut anchor = self.matched_execution.clone()?;
-        // Re-derive against the same recorded inputs the decision used: the
-        // persisted decision-time inputs stand in exactly when the decision
-        // substituted the submit's inputs (one shared rule).
-        crate::copy_lifecycle::adopt_current_inputs(&mut anchor, &self.input_tables());
+        // Re-derive against the same inputs the decision judged it with. A
+        // client-requested copy records none: the decision persisted those
+        // of the build it holds (#271). A decision recorded before then
+        // substituted the decision-time inputs (one shared rule).
+        let judged = self
+            .anchor_input_tables
+            .as_ref()
+            .filter(|_| crate::copy_lifecycle::registered_without_inputs(&anchor))
+            .and_then(|value| serde_json::from_value::<Vec<InputTable>>(value.clone()).ok());
+        match judged {
+            Some(inputs) => anchor.input_tables = inputs,
+            None => crate::copy_lifecycle::adopt_current_inputs(&mut anchor, &self.input_tables()),
+        }
         Some(anchor)
     }
 
@@ -1175,6 +1205,7 @@ mod tests {
             rendered_volatile_values: None,
             volatile_evaluation_requested: None,
             volatile_rerun_form: None,
+            anchor_input_tables: None,
             dialect: None,
             execution_decision_id: Some("d".into()),
             decision: "skip".into(),
@@ -1220,6 +1251,25 @@ mod tests {
 
         let sql_copy = decision_row(Some("h")).anchor().unwrap();
         assert!(sql_copy.input_tables.is_empty());
+    }
+
+    /// A client-requested copy anchor the decision judged with the inputs of
+    /// the build it holds (#271) is re-derived with exactly those, not with
+    /// the decision-time inputs at the copy's epoch.
+    #[test]
+    fn explain_anchor_reads_the_inputs_a_copy_was_judged_with() {
+        let mut row = decision_row(None);
+        row.anchor_input_tables =
+            Some(serde_json::json!([{ "name": "PROD.UP", "last_modified_epoch": 3 }]));
+        let judged = row.anchor().unwrap();
+        assert_eq!(judged.input_tables.len(), 1);
+        assert_eq!(judged.input_tables[0].name, "PROD.UP");
+        assert_eq!(judged.input_tables[0].last_modified_epoch, Some(3));
+
+        // Only a client-requested copy records none of its own.
+        let mut sql_copy = decision_row(Some("h"));
+        sql_copy.anchor_input_tables = row.anchor_input_tables.clone();
+        assert!(sql_copy.anchor().unwrap().input_tables.is_empty());
     }
 
     /// The same rule for the unmatched latest build SHAPE 7 is judged
