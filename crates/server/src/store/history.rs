@@ -411,11 +411,44 @@ impl Store {
     /// (`clone_source_execution_id`, each a confirmed row of the organization).
     /// A copy holds exactly its source's result, so what that build recorded at
     /// build time is what the copy was computed from (#264). `None` when the
-    /// chain is broken or longer than 16 copies.
+    /// chain is broken or longer than 16 copies, or when another write may
+    /// have supplied the rows instead (#271, [`Store::write_between`]): to
+    /// `row`'s relation since `row` was granted, or to a relation between
+    /// the write a copy recorded and the copy's read of it. A Warehouse
+    /// whose client checks the source in the transaction that copies it
+    /// (`Warehouse::copy_validates_source`: DuckDB) proves the copy read the
+    /// recorded write, so there an ordinary `row`, read only to be copied
+    /// from, is not checked either.
     pub(crate) async fn held_build(
         &self,
         org_id: &str,
         row: ExecutionRow,
+    ) -> sqlx::Result<Option<ExecutionRow>> {
+        let checked = row.clone_source_table.is_some()
+            || !Warehouse::from_dialect(&row.dialect).copy_validates_source();
+        if checked && self.write_between(org_id, &row, None).await? {
+            return Ok(None);
+        }
+        self.follow_copies(org_id, row, true).await
+    }
+
+    /// The build `row` names through its copies' recorded source builds,
+    /// without asking whether another write supplied the rows: which build
+    /// a decision selected, for its audit row. `None` when the chain is
+    /// broken or longer than 16 copies.
+    pub(crate) async fn recorded_build(
+        &self,
+        org_id: &str,
+        row: ExecutionRow,
+    ) -> sqlx::Result<Option<ExecutionRow>> {
+        self.follow_copies(org_id, row, false).await
+    }
+
+    async fn follow_copies(
+        &self,
+        org_id: &str,
+        row: ExecutionRow,
+        checked: bool,
     ) -> sqlx::Result<Option<ExecutionRow>> {
         const HELD_BUILD_HOPS: usize = 16;
         let mut row = row;
@@ -427,11 +460,87 @@ impl Store {
                 return Ok(None);
             };
             match self.execution_by_id(org_id, source_id).await? {
-                Some(source) if source.status == "confirmed" => row = source,
+                Some(source)
+                    if source.status == "confirmed"
+                        && !(checked
+                            && self
+                                .copied_over_another_write(org_id, &row, &source)
+                                .await?) =>
+                {
+                    row = source
+                }
                 _ => return Ok(None),
             }
         }
         Ok(None)
+    }
+
+    /// Whether `copy`, a confirmed copy that recorded `source` as the write
+    /// it read, may hold another write's rows (#271): another write to the
+    /// source's relation may have come between `source` and the copy's read
+    /// ([`Store::write_between`]). Never on a Warehouse whose client checks
+    /// the source in the transaction that copies it.
+    pub(crate) async fn copied_over_another_write(
+        &self,
+        org_id: &str,
+        copy: &ExecutionRow,
+        source: &ExecutionRow,
+    ) -> sqlx::Result<bool> {
+        if Warehouse::from_dialect(&copy.dialect).copy_validates_source() {
+            return Ok(false);
+        }
+        self.write_between(org_id, source, Some(copy)).await
+    }
+
+    /// Whether a write other than `row` to `row`'s relation, in its physical
+    /// scope, may have come after `row`'s write and before `until`'s read
+    /// (`until` a copy of the relation, which read it before it confirmed),
+    /// or at any time since when `until` is `None` (#271). Only the server's
+    /// write order rules a write W out (migration 0039); epochs never do,
+    /// since a client's epochs do not order overlapping writes:
+    ///
+    /// - W confirmed before `row` was granted: W's write ended before
+    ///   `row`'s began.
+    /// - W was granted after `until` confirmed: W's write began after the
+    ///   copy had read the relation.
+    ///
+    /// Every other W counts, pending or confirmed, whenever its confirmation
+    /// arrives. A recorded `row` (RecordExecutions) has no grant, so no
+    /// earlier write is ruled out; a recorded W has no grant, so it is never
+    /// shown to follow `until`. Rows written before migration 0039 have no
+    /// order and are never ruled out.
+    pub(crate) async fn write_between(
+        &self,
+        org_id: &str,
+        row: &ExecutionRow,
+        until: Option<&ExecutionRow>,
+    ) -> sqlx::Result<bool> {
+        sqlx::query_scalar(
+            r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM executions r
+                JOIN executions w
+                  ON w.org_id = r.org_id
+                 AND w.warehouse_family = r.warehouse_family
+                 AND w.physical_target_key = r.physical_target_key
+                 AND NULLIF(w.table_namespace, '') IS NOT DISTINCT FROM NULLIF(r.table_namespace, '')
+                 AND w.id <> r.id
+                WHERE r.org_id = $1 AND r.id = $2
+                  AND r.target_table <> ''
+                  -- W confirmed before `row` was granted. An unknown
+                  -- order (NULL) rules nothing out.
+                  AND NOT COALESCE(w.status = 'confirmed' AND w.confirmed_seq < r.granted_seq, false)
+                  -- W granted after `until` confirmed.
+                  AND NOT COALESCE(w.granted_seq > $3::bigint, false)
+            )
+            "#,
+        )
+        .bind(org_id)
+        .bind(row.id)
+        .bind(until.map(|copy| copy.confirmed_seq.unwrap_or(i64::MAX)))
+        .fetch_one(&self.pool)
+        .await
     }
 
     /// Current seed loads with a seed's reuse identity under other names
@@ -651,46 +760,11 @@ impl Store {
             .fetch_optional(&self.pool)
             .await?;
         // Corrupt recorded evidence on the source row fails the lookup.
-        let Some(build) = row
+        Ok(row
             .filter(|row| row.last_modified_epoch.is_some() && !row.target_table.is_empty())
             .map(|r| r.into_checked(true))
             .transpose()?
-            .map(CopySourceBuild::of)
-        else {
-            return Ok(None);
-        };
-        let pending_write = self
-            .has_pending_write(org_id, source_table, table_namespace, dialect)
-            .await?;
-        Ok(Some(CopySourceBuild {
-            pending_write,
-            ..build
-        }))
-    }
-
-    /// Whether a write to `target` in its physical scope is pending: one
-    /// submitted and not yet confirmed. Until it confirms, which build the
-    /// relation holds is ambiguous: it may have written before the current
-    /// build confirmed (#271).
-    async fn has_pending_write(
-        &self,
-        org_id: &str,
-        target: &str,
-        table_namespace: Option<&str>,
-        dialect: &str,
-    ) -> sqlx::Result<bool> {
-        sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM executions WHERE org_id = $1 AND status = 'pending' \
-             AND warehouse_family = $2 \
-             AND NULLIF(table_namespace, '') IS NOT DISTINCT FROM $3 \
-             AND physical_target_key = $4)",
-        )
-        .bind(org_id)
-        .bind(warehouse_family(dialect))
-        .bind(crate::execution::non_blank_namespace(table_namespace))
-        .bind(Warehouse::physical_scope_key(dialect, target))
-        .fetch_one(&self.pool)
-        .await
+            .map(CopySourceBuild::of))
     }
 }
 
@@ -722,10 +796,6 @@ pub struct CopySourceBuild {
     /// the copy, while unchanged, as this build (#200).
     pub execution_id: i64,
     pub last_modified_epoch: Option<i64>,
-    /// A write to the source relation was pending when it was read: the
-    /// relation may hold that write's rows, so the copy records no build it
-    /// holds (#271).
-    pub pending_write: bool,
 }
 
 impl CopySourceBuild {
@@ -747,7 +817,6 @@ impl CopySourceBuild {
             input_names,
             execution_id: source.id,
             last_modified_epoch: source.last_modified_epoch,
-            pending_write: false,
         }
     }
 }

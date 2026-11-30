@@ -618,17 +618,40 @@ from. As the Reuse candidate it is judged as that build
   hundred milliseconds before the confirmation; before #271 only an equal
   epoch recorded the build, so a copy requested with the metadata epoch
   recorded none (in both captures above).
-- *A write that may have come between leaves the build unknown.* An epoch
-  no later than the current build's confirmation does not show which build
-  wrote it when another write overlapped: a build submitted earlier can
-  confirm after a later one overwrote the relation, whose epoch then
-  precedes the confirmation. So the copy records no build while a write to
-  the source is pending at registration (`CopySourceBuild::pending_write`),
-  and its Confirm clears the recorded build when a write to that build's
-  Target relation is pending or was submitted after it (`Store::confirm`).
-  This is the barrier Databricks direct registrations already use: a
-  submission cannot show which pending write completes last, so a source
-  with an abandoned pending write gives its copies no known build.
+- *A write that may have come between leaves the build unknown.* A
+  client's epochs do not order overlapping writes: a build submitted
+  earlier can confirm after a later one overwrote the relation, two writers
+  can report one epoch, and one granted after a build finished can report
+  an earlier epoch. So whether another write W supplied the rows is decided
+  by the server's own write order alone, whenever the build is relied on
+  (`Store::write_between`, `Store::held_build`, Stand-ins). Every grant and
+  confirmation, and the receipt of a recorded outcome, takes the next value
+  of one sequence (`executions.granted_seq`, `confirmed_seq`, migration
+  0039). The value is taken between the request's arrival and its response,
+  so a client writes only after its grant's value and confirms only after
+  its write. W is ruled out only when:
+  - W confirmed (or was recorded) before the trusted write was granted, so
+    W's write had ended before it began; or
+  - W was granted after the copy that read the relation confirmed, so W's
+    write began after the copy had read.
+
+  Every other W counts, pending or confirmed, whatever epoch it reports and
+  whichever confirmation arrives first. This applies to the copy's own
+  relation since the copy was granted, and to each relation in its chain
+  between the build the copy recorded and the copy's read. A recorded
+  outcome (RecordExecutions) has no grant: as the trusted write, nothing
+  before it is ruled out, and as W, it is never shown to follow a copy. A
+  row written before migration 0039 has no order and is never ruled out. A
+  Result copy source is passed over by the same rule, and when its
+  relation's current state is no longer the execution the lookup selected.
+  On DuckDB, whose client checks the source's evidence in the transaction
+  that copies it (`Warehouse::copy_validates_source`), only the copy's own
+  relation is checked. This rule is deliberately conservative: a pending
+  write that is never confirmed, or a source recorded by RecordExecutions
+  over earlier writes of its relation, gives its copies no known build, and
+  each rebuilds once.
+  Using epochs, record receipt and runtime as further ordering evidence,
+  and attributing upstream reads the same way, is #280.
 - *It is reused only over the inputs that build read*, each by name or as
   its Stand-in at the exact recorded epoch, with each reference binding as
   that build's did, for every kind (`copy_search::reads_as_recorded`,

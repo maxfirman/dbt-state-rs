@@ -1510,8 +1510,17 @@ async fn result_copy_fallback(
             let Some(source) = source else {
                 break;
             };
+            // Replaced since the lookup selected it (#271): a grant would name
+            // the selected execution's epoch over another's rows. DuckDB's
+            // client checks the source in the transaction that copies it.
+            if source.id != equivalent.source_execution_id
+                && !Warehouse::from_dialect(&req.dialect).copy_validates_source()
+            {
+                continue;
+            }
             // A copy is judged by the build it holds; one whose build cannot
-            // be established is passed over.
+            // be established, or whose relation another write may have
+            // overwritten since (`Store::held_build`, #271), is passed over.
             let Some(held) = store.held_build(org_id, source.clone()).await? else {
                 continue;
             };

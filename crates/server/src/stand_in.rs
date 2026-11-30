@@ -2,8 +2,10 @@
 //! inputs"): which recorded build a relation a workload reads stands for.
 //!
 //! A relation that is the Target relation of a copy this server recorded (a
-//! Result copy on submit or a RegisterClone), unchanged since the copy,
-//! stands for the confirmed build it was copied from. Hosted reads a dev
+//! Result copy on submit or a RegisterClone), unchanged since the copy, and
+//! with no other write that may have supplied its rows instead (#271,
+//! `Store::write_between`), stands for the confirmed build it was copied
+//! from. Hosted reads a dev
 //! test over a copy of the prod upstream as the prod test (VERIFIED LIVE
 //! 2026-11-21, `data_test_history.jsonl` F34, F31, F33, F35). Names or
 //! schema abstraction never make two relations one: a dev relation with the
@@ -98,10 +100,20 @@ pub(crate) async fn input_reads(
                 if let std::collections::hash_map::Entry::Vacant(slot) = sources.entry(source_id) {
                     slot.insert(store.execution_by_id(&evidence.org_id, source_id).await?);
                 }
-                sources
-                    .get(&source_id)
-                    .and_then(Option::as_ref)
-                    .and_then(|source| stand_in(input, copy, source))
+                match sources.get(&source_id).and_then(Option::as_ref) {
+                    // Another write may have supplied the copy's rows, to its
+                    // relation since the copy or to the source before the
+                    // copy read it (#271): the input stands for itself.
+                    Some(source)
+                        if !store.write_between(&evidence.org_id, copy, None).await?
+                            && !store
+                                .copied_over_another_write(&evidence.org_id, copy, source)
+                                .await? =>
+                    {
+                        stand_in(input, copy, source)
+                    }
+                    _ => None,
+                }
             }
             None => None,
         };

@@ -209,6 +209,12 @@ pub struct ExecutionRow {
     /// it was made from. A data test reads the copy, while unchanged since
     /// the copy, as that build (`data_test_history`).
     pub clone_source_execution_id: Option<i64>,
+    /// Migration 0039 (#271): where the server granted and confirmed this
+    /// write in its write order (`execution_write_seq`). `granted_seq` is
+    /// `None` for a recorded outcome (RecordExecutions), which had no grant,
+    /// and both are `None` on rows written before the migration.
+    pub granted_seq: Option<i64>,
+    pub confirmed_seq: Option<i64>,
     /// A Snowflake data test's versioned history key (#200); `None` on every
     /// other row and on data tests recorded before the key, which never match.
     pub data_test_key: Option<String>,
@@ -288,6 +294,7 @@ impl ExecutionRow {
         execution_runtime_ms, execution_results, input_tables, status, request_id, \
         clone_source_table, clone_source_inputs, display_submitted_at_ms, direct_copy_provenance, submit_copy_provenance, analyzed_copy_proof, producer_revision, \
         clone_source_execution_id, data_test_key, node_binding_hash, \
+        granted_seq, confirmed_seq, \
         (extract(epoch from confirmed_at) * 1000)::bigint AS confirmed_at_ms";
 
     /// Decode the stored encodings of the recorded inputs (JSONB) and cached
@@ -375,6 +382,8 @@ impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for ExecutionRow {
                 .try_get::<Option<serde_json::Value>, _>("clone_source_inputs")?
                 .and_then(|v| serde_json::from_value(v).ok()),
             clone_source_execution_id: row.try_get("clone_source_execution_id")?,
+            granted_seq: row.try_get("granted_seq")?,
+            confirmed_seq: row.try_get("confirmed_seq")?,
             data_test_key: row.try_get("data_test_key")?,
             confirmed_at_ms: row.try_get("confirmed_at_ms")?,
             display_submitted_at_ms: row.try_get("display_submitted_at_ms")?,
@@ -592,10 +601,15 @@ impl Store {
                 execution_runtime_ms, execution_results, confirmed_at, clone_source_inputs,
                 node_profile_name, node_project_name, node_target_name, display_submitted_at_ms, node_macros_hash, direct_copy_provenance, submit_copy_provenance, analyzed_copy_proof, producer_revision,
                 data_test_key, clone_source_execution_id, principal_id, node_binding_hash,
-                fallback_input_tables
+                fallback_input_tables, granted_seq, confirmed_seq
             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,
                       $21,$22,$23,$24,CASE WHEN $25 THEN now() END,$26,$27,$28,$29,$30,$31,$32,$33,$34,
-                      $35,$36,$37,$38,$39,$40)
+                      $35,$36,$37,$38,$39,$40,
+                      -- The write order (#271, migration 0039): a pending row
+                      -- is granted now; a recorded outcome was received now,
+                      -- after its write ended, and had no grant.
+                      CASE WHEN $25 THEN NULL ELSE nextval('execution_write_seq') END,
+                      CASE WHEN $25 THEN nextval('execution_write_seq') END)
             "#,
         )
         .bind(&e.org_id)
@@ -753,27 +767,10 @@ impl Store {
                     ELSE input_tables END,
                 fallback_input_tables = NULL,
                 clone_source_inputs = CASE WHEN $7 THEN NULL ELSE clone_source_inputs END,
-                clone_source_execution_id = CASE
-                    WHEN $7 THEN NULL
-                    -- A client-requested copy holds the build it recorded
-                    -- only while no other write to that build's Target
-                    -- relation could have come between: none pending, none
-                    -- submitted since (#271). Otherwise which rows it holds
-                    -- is unknown.
-                    WHEN node_sql_hash IS NULL AND clone_source_execution_id IS NOT NULL
-                        AND EXISTS (
-                            SELECT 1 FROM executions held
-                            JOIN executions other
-                              ON other.org_id = held.org_id
-                             AND other.warehouse_family = held.warehouse_family
-                             AND NULLIF(other.table_namespace, '') IS NOT DISTINCT FROM NULLIF(held.table_namespace, '')
-                             AND other.physical_target_key = held.physical_target_key
-                             AND other.id <> held.id
-                             AND (other.status = 'pending' OR other.id > held.id)
-                            WHERE held.org_id = executions.org_id
-                              AND held.id = executions.clone_source_execution_id
-                        ) THEN NULL
-                    ELSE clone_source_execution_id END,
+                clone_source_execution_id = CASE WHEN $7 THEN NULL ELSE clone_source_execution_id END,
+                -- When the client finished writing, in the write order
+                -- (#271, migration 0039).
+                confirmed_seq = nextval('execution_write_seq'),
                 -- A registered Databricks copy must still refer to the same
                 -- current physical source at publication. A raced source write
                 -- invalidates adoption evidence, without inventing a hosted

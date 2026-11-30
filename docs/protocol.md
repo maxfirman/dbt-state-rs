@@ -1347,8 +1347,10 @@ Lifecycle:
   `explain_post_copy_identity.jsonl`, `explain_snapshot_register_clone.jsonl`,
   `explain_incremental_copy_history.jsonl`, #93).
 - A copy records no inputs. It holds the rows of the build it was copied
-  from, recorded at registration when no overlapping write makes that
-  ambiguous, and is reused only when that build read the submit's inputs,
+  from, recorded at registration, while the server's write order rules out
+  every other write that may have supplied them instead (to the copy's
+  relation since its grant, and to each source between its build and the
+  copy's read; migration 0039, `Store::write_between`), and is reused only when that build read the submit's inputs,
   each by name or as its Stand-in, every reference bound as that build's
   (on Snowflake). Its freshness is judged against the epochs that build
   recorded: an upstream newer than that build drifts, also one that changed

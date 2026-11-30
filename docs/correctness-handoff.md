@@ -190,13 +190,20 @@ Do not weaken these without new evidence.
   (`submit_decision::judge_registered_copy`,
   [ADR 0007](adr/0007-lag-tolerance-and-upstream-producers.md#client-requested-copies)).
   Registration records the source build when the request's source epoch is
-  no later than its confirmation, as the client's metadata epoch is, and no
-  write to the source is pending; Confirm clears it when one is pending or
-  was submitted since. On Snowflake each reference must bind as that
+  no later than its confirmation, as the client's metadata epoch is. The
+  build is trusted, whenever it is relied on, only while the server's write
+  order rules out every other write to each relation in the chain: one that
+  confirmed before the trusted write's grant, or was granted after the
+  copy's confirmation (`Store::write_between`, migration 0039). Epochs never
+  order two writers there, so the rule is conservative: under contention a
+  copy rebuilds once. On Snowflake each reference must bind as that
   build's, for every kind (two dev copies that traded places rebuild). A
   copy without a recorded build (registered before migration 0029, or over
   an overlapping write) rebuilds once over upstreams. Regressions:
-  `register_clone_inputs.rs`.
+  `register_clone_inputs.rs`; its `#[ignore]`d cases are the wider
+  concurrent-write attribution (own-target reuse over an overlapping copy,
+  upstream reads attributed by epoch, RecordExecutions producers), open in
+  #280.
   **Open:** whether hosted reuses a copy whose source's upstream changed
   between the source build and the copy (this server rebuilds it: the
   copy's rows predate the change; `register_clone_inputs.rs::a_copy_is_judged_against_the_inputs_of_the_build_it_holds`,

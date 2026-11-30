@@ -296,7 +296,7 @@ async fn capture_inner(pool: &PgPool, i: &CaptureInput) -> sqlx::Result<()> {
         let store = crate::store::Store::new(pool.clone());
         match store.execution_by_id(&i.org_id, id).await? {
             Some(source) if source.status == "confirmed" => store
-                .held_build(&i.org_id, source)
+                .recorded_build(&i.org_id, source)
                 .await?
                 .map(|build| build.id),
             _ => None,

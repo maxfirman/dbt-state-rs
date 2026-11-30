@@ -470,6 +470,14 @@ async fn every_outcome_carries_its_decision_reason() {
     };
     confirm(store, &ids, BUILT).await;
 
+    // Before the rebuilds below, each of which leaves a write to prod's
+    // relation pending: prod is copied from only while none is (#271).
+    let forbids_copies = environment_model_over_prod("dev").clone_chain_depth_limit(0);
+    let limit = sql(forbids_copies.build()).await;
+    assert_eq!(limit.record().reason, DecisionReason::CopyChainLimit);
+    let copy = sql(environment_model_over_prod("dev").build()).await;
+    assert_eq!(copy.record().reason, DecisionReason::ResultCopy);
+
     let fresh = sql(environment_model("prod").own_epoch(Some(BUILT)).build()).await;
     assert_eq!(fresh.record().reason, DecisionReason::Reused(Reuse::Fresh));
     let outdated = sql(environment_model("prod")
@@ -523,12 +531,6 @@ async fn every_outcome_carries_its_decision_reason() {
         ),
         (Some(6), Some(6))
     );
-
-    let forbids_copies = environment_model_over_prod("dev").clone_chain_depth_limit(0);
-    let limit = sql(forbids_copies.build()).await;
-    assert_eq!(limit.record().reason, DecisionReason::CopyChainLimit);
-    let copy = sql(environment_model_over_prod("dev").build()).await;
-    assert_eq!(copy.record().reason, DecisionReason::ResultCopy);
 
     let seed_first = submit_values(store, environment_seed("prod").values("v1")).await;
     assert_eq!(seed_first.record().reason, DecisionReason::FirstBuild);

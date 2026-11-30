@@ -315,14 +315,14 @@ impl ExecutionEvidence {
         // warehouse metadata epoch, slightly before the confirmation
         // (explain_register_clone_input_origin.jsonl: 1795864672228 against
         // the build's 1795864672607); a later epoch is a modification since.
-        // A pending write to the source may have written before that build
-        // confirmed, so the epoch proves no build: none is recorded.
+        // Whether another write to the source may have supplied the copied
+        // rows instead is asked whenever the build is relied on
+        // (`Store::held_build`), when every write that may have come between
+        // is known.
         evidence.clone_source_execution_id = source
             .filter(|s| {
-                !s.pending_write
-                    && req.clone_source_last_modified_epoch.is_none_or(|epoch| {
-                        s.last_modified_epoch.is_some_and(|built| epoch <= built)
-                    })
+                req.clone_source_last_modified_epoch
+                    .is_none_or(|epoch| s.last_modified_epoch.is_some_and(|built| epoch <= built))
             })
             .map(|s| s.execution_id);
         evidence.node_unique_id = req.labels.get("dbt_node_unique_id").cloned();
