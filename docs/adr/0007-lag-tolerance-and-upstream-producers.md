@@ -636,20 +636,27 @@ from. As the Reuse candidate it is judged as that build
     write began after the copy had read.
 
   Every other W counts, pending or confirmed, whatever epoch it reports and
-  whichever confirmation arrives first. This applies to the copy's own
+  whichever confirmation arrives first, and a W that is never confirmed
+  counts for good. This applies to the copy's own
   relation since the copy was granted, and to each relation in its chain
   between the build the copy recorded and the copy's read. A recorded
   outcome (RecordExecutions) has no grant: as the trusted write, nothing
   before it is ruled out, and as W, it is never shown to follow a copy. A
-  row written before migration 0039 has no order and is never ruled out. A
+  row confirmed before migration 0039 is ruled out by every later grant;
+  one granted before it has no grant value, like a recorded outcome. A
   Result copy source is passed over by the same rule, and when its
   relation's current state is no longer the execution the lookup selected.
   On DuckDB, whose client checks the source's evidence in the transaction
   that copies it (`Warehouse::copy_validates_source`), only the copy's own
-  relation is checked. This rule is deliberately conservative: a pending
-  write that is never confirmed, or a source recorded by RecordExecutions
-  over earlier writes of its relation, gives its copies no known build, and
-  each rebuilds once.
+  relation is checked. This rule is deliberately conservative. Contention
+  that resolves costs one rebuild or copy. But a pending write that is
+  never confirmed (an interrupted run) leaves its relation's copies without
+  a known build until it is, and a source recorded by RecordExecutions over
+  earlier writes of its relation gives its copies none. A dev target with
+  such a pending write is then copied again on each submit instead of
+  reused, and its downstreams see a new upstream epoch. That is a cost in
+  copies and rebuilds, never in rows; bounding it (a grant lease) is a
+  decision for #280.
   Using epochs, record receipt and runtime as further ordering evidence,
   and attributing upstream reads the same way, is #280.
 - *It is reused only over the inputs that build read*, each by name or as

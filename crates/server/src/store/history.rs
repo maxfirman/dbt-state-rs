@@ -505,10 +505,13 @@ impl Store {
     ///   copy had read the relation.
     ///
     /// Every other W counts, pending or confirmed, whenever its confirmation
-    /// arrives. A recorded `row` (RecordExecutions) has no grant, so no
-    /// earlier write is ruled out; a recorded W has no grant, so it is never
-    /// shown to follow `until`. Rows written before migration 0039 have no
-    /// order and are never ruled out.
+    /// arrives; a W that is never confirmed counts for good. A recorded `row`
+    /// (RecordExecutions) has no grant, so no earlier write is ruled out; a
+    /// recorded W has no grant, so it is never shown to follow `until`. A
+    /// row confirmed before migration 0039 is ruled out by any later grant;
+    /// one that was then pending, or a `row` granted then, has no grant
+    /// value and rules nothing out. A `row` that is not found, or has no
+    /// Target relation, may hold anything: `true`.
     pub(crate) async fn write_between(
         &self,
         org_id: &str,
@@ -517,23 +520,22 @@ impl Store {
     ) -> sqlx::Result<bool> {
         sqlx::query_scalar(
             r#"
-            SELECT EXISTS (
-                SELECT 1
+            SELECT COALESCE((
+                SELECT r.target_table = '' OR EXISTS (
+                    SELECT 1 FROM executions w
+                    WHERE w.org_id = r.org_id
+                      AND w.warehouse_family = r.warehouse_family
+                      AND w.physical_target_key = r.physical_target_key
+                      AND NULLIF(w.table_namespace, '') IS NOT DISTINCT FROM NULLIF(r.table_namespace, '')
+                      AND w.id <> r.id
+                      -- W confirmed before `row` was granted. An unknown
+                      -- order (NULL) rules nothing out.
+                      AND NOT COALESCE(w.status = 'confirmed' AND w.confirmed_seq < r.granted_seq, false)
+                      -- W granted after `until` confirmed.
+                      AND NOT COALESCE(w.granted_seq > $3::bigint, false))
                 FROM executions r
-                JOIN executions w
-                  ON w.org_id = r.org_id
-                 AND w.warehouse_family = r.warehouse_family
-                 AND w.physical_target_key = r.physical_target_key
-                 AND NULLIF(w.table_namespace, '') IS NOT DISTINCT FROM NULLIF(r.table_namespace, '')
-                 AND w.id <> r.id
                 WHERE r.org_id = $1 AND r.id = $2
-                  AND r.target_table <> ''
-                  -- W confirmed before `row` was granted. An unknown
-                  -- order (NULL) rules nothing out.
-                  AND NOT COALESCE(w.status = 'confirmed' AND w.confirmed_seq < r.granted_seq, false)
-                  -- W granted after `until` confirmed.
-                  AND NOT COALESCE(w.granted_seq > $3::bigint, false)
-            )
+            ), true)
             "#,
         )
         .bind(org_id)

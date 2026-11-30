@@ -100,11 +100,13 @@ cargo clippy --workspace --all-targets --features fuzz -- -D warnings   # CI lin
      copy is revalidated the same way before reuse (#264, ADR 0007). A
      client-requested copy (RegisterClone) is reused only over the inputs of
      the build it holds, bound as that build's, at its recorded epochs,
-     never because of its copy time. A copy holds its recorded build only
-     while the server's own write order (never client epochs) rules out
-     every other write to each relation in its chain; otherwise the build is
-     unknown and the copy rebuilds (`Store::write_between`, #271; wider
-     concurrent-write attribution is #280). DuckDB has
+     never because of its copy time. A RegisterClone or submit Result copy
+     holds its recorded build only while the server's own write order (never
+     client epochs) rules out every other write to each relation in its
+     chain; otherwise the build is unknown and the copy rebuilds
+     (`Store::write_between`, #271). Seed copies, upstream reads and
+     own-target reuse under concurrent writes are not covered yet (#280).
+     DuckDB has
      its own checked copy subset ([docs/duckdb.md](docs/duckdb.md)). Other
      dialects keep exact SQL and do no automatic cross-target reuse. A namespace
      alone never justifies SKIP.

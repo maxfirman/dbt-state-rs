@@ -195,8 +195,10 @@ Do not weaken these without new evidence.
   order rules out every other write to each relation in the chain: one that
   confirmed before the trusted write's grant, or was granted after the
   copy's confirmation (`Store::write_between`, migration 0039). Epochs never
-  order two writers there, so the rule is conservative: under contention a
-  copy rebuilds once. On Snowflake each reference must bind as that
+  order two writers there, so the rule is conservative: contention that
+  resolves costs one rebuild, and a pending write that is never confirmed
+  leaves its relation's copies unproven until it is (a dev target is then
+  copied on each submit; a grant lease is open in #280). On Snowflake each reference must bind as that
   build's, for every kind (two dev copies that traded places rebuild). A
   copy without a recorded build (registered before migration 0029, or over
   an overlapping write) rebuilds once over upstreams. Regressions:

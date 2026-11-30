@@ -18,12 +18,16 @@
 -- compared across writers here: a client's epochs do not order overlapping
 -- writes.
 --
--- Rows written before this migration have neither value: nothing is known
--- to precede or follow them, so they never rule a write out.
+-- Rows written before this migration have no grant value: when they
+-- started is unknown, as for a recorded outcome. A row already confirmed
+-- finished before every later grant, so it takes confirmed_seq 0, below
+-- every value the sequence issues. A row still pending keeps neither and
+-- takes its confirmed_seq when it confirms.
 CREATE SEQUENCE execution_write_seq;
 ALTER TABLE executions
     ADD COLUMN granted_seq BIGINT,
     ADD COLUMN confirmed_seq BIGINT;
+UPDATE executions SET confirmed_seq = 0 WHERE status = 'confirmed';
 
 -- Every write of one relation, across statuses (the physical-target index
 -- covers confirmed rows only). The namespace is compared through NULLIF and
