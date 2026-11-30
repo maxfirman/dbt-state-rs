@@ -60,8 +60,9 @@ pub(crate) fn stand_in(
         producer: Producer::Build(source.producer_identity()),
         read_copy: Some(read.name.clone()),
         held: HeldRows::Of(source.id),
-        // Read where the copy was read (#271).
-        read_seq: read.read_seq,
+        // Read where the copy froze its rows: its grant (#271). A write to
+        // the source granted since did not supply them.
+        read_seq: copy.granted_seq.or(read.read_seq),
         pending_builds: Vec::new(),
     })
 }

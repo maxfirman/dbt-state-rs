@@ -16,7 +16,9 @@ mod support;
 use dbt_state_proto::query_cache as qc;
 use support::demo::{self, relation, transient_at, DEV_SCHEMA, NS, PROD_SCHEMA};
 use support::legacy;
-use support::scenario::{into_clone, variant, ExecutionType, Scenario, Submit};
+use support::scenario::{
+    duckdb_ctas_at, duckdb_model, into_clone, variant, ExecutionType, Scenario, Submit,
+};
 use support::start_server;
 
 const BASE: i64 = 1_795_864_600_000;
@@ -2529,7 +2531,7 @@ async fn a_record_names_a_build_only_when_it_finished_before_the_downstream() {
         let sc = Scenario::connect(&server).await.at(NOW);
         let record = || async {
             let stored = sc
-                .record([prod_downstream().record(transient_at(PROD_DN_EPOCH))])
+                .record([prod_downstream().record(transient_at(PROD_DN_EPOCH).runtime(1_000))])
                 .await
                 .expect("record");
             assert_eq!(stored, 1);
@@ -2653,7 +2655,7 @@ async fn a_record_over_same_logic_builds_is_judged_alike_in_either_order() {
             .await;
         let record = || async {
             let stored = sc
-                .record([prod_downstream().record(transient_at(PROD_DN_EPOCH))])
+                .record([prod_downstream().record(transient_at(PROD_DN_EPOCH).runtime(1_000))])
                 .await
                 .expect("record");
             assert_eq!(stored, 1);
@@ -2678,6 +2680,151 @@ async fn a_record_over_same_logic_builds_is_judged_alike_in_either_order() {
                 "ready_to_execute"
             },
             "recorded first: {recorded_first}, tolerance {tolerance_seconds} s"
+        );
+    }
+}
+
+/// Prod's downstream ran from 6 s to 10 s after its upstream's first build
+/// reported its epoch, and is recorded reading that epoch. A build whose
+/// confirmation the server learned of during the downstream's run (9 s,
+/// 10 s), with the record delivered before or after it, is not shown to
+/// precede the read: dev's copy of the downstream rebuilds at zero Lag
+/// tolerance. One confirmed before the run (5 s) is what it read.
+#[tokio::test]
+async fn a_record_names_a_build_only_when_it_confirmed_before_the_read() {
+    for (confirmed_after, recorded_first, reused) in [
+        (9_000, false, false),
+        (10_000, true, false),
+        (10_000, false, false),
+        (5_000, false, true),
+    ] {
+        let server = start_server().await;
+        let sc = Scenario::connect(&server).await.at(NOW);
+        let build = sc
+            .at(PROD_UP_EPOCH - 1_000)
+            .execute_id(upstream(PROD_SCHEMA, "UP"))
+            .await;
+        let finished = PROD_UP_EPOCH + 10_000;
+        let record = || async {
+            let stored = sc
+                .record([prod_downstream().record(transient_at(finished).runtime(4_000))])
+                .await
+                .expect("record");
+            assert_eq!(stored, 1);
+        };
+        if recorded_first {
+            record().await;
+        }
+        assert!(
+            sc.at(PROD_UP_EPOCH + confirmed_after)
+                .confirm(&build, transient_at(PROD_UP_EPOCH))
+                .await
+        );
+        if !recorded_first {
+            record().await;
+        }
+        assert_eq!(
+            dev_verdict_over(&sc, finished, PROD_UP_EPOCH, 0).await,
+            if reused {
+                "skip_execution"
+            } else {
+                "ready_to_execute"
+            },
+            "confirmed after {confirmed_after} ms, recorded first: {recorded_first}"
+        );
+    }
+}
+
+/// Prod's upstream is built twice with the same SQL at one epoch: the first
+/// confirms before prod's downstream runs, the second after it finished.
+/// The downstream is recorded before or after the second confirmation.
+/// Either way the producer is that logic and the rows either build's:
+/// within Lag tolerance the downstream is reused, at zero it rebuilds.
+#[tokio::test]
+async fn a_late_same_logic_confirmation_keeps_the_known_producer() {
+    for (recorded_first, tolerance_seconds) in
+        [(true, 3_600), (false, 3_600), (true, 0), (false, 0)]
+    {
+        let server = start_server().await;
+        let sc = Scenario::connect(&server).await.at(NOW);
+        let early = sc.at(PROD_UP_EPOCH + 1);
+        early
+            .build(upstream(PROD_SCHEMA, "UP"), PROD_UP_EPOCH)
+            .await;
+        let second = early
+            .execute_id(
+                upstream(PROD_SCHEMA, "UP")
+                    .upstream(&relation(PROD_SCHEMA, "IN_UP"), INPUT_EPOCH + 1)
+                    .own_epoch(Some(PROD_UP_EPOCH)),
+            )
+            .await;
+        let record = || async {
+            let stored = sc
+                .record([prod_downstream().record(transient_at(PROD_DN_EPOCH).runtime(1_000))])
+                .await
+                .expect("record");
+            assert_eq!(stored, 1);
+        };
+        if recorded_first {
+            record().await;
+        }
+        assert!(
+            sc.at(PROD_DN_EPOCH + 1_000)
+                .confirm(&second, transient_at(PROD_UP_EPOCH))
+                .await
+        );
+        if !recorded_first {
+            record().await;
+        }
+        assert_eq!(
+            sc.verdict(
+                prod_downstream()
+                    .own_epoch(Some(PROD_DN_EPOCH))
+                    .tolerance_seconds(tolerance_seconds)
+            )
+            .await,
+            if tolerance_seconds > 0 {
+                "skip_execution"
+            } else {
+                "ready_to_execute"
+            },
+            "recorded first: {recorded_first}, tolerance {tolerance_seconds} s"
+        );
+    }
+}
+
+/// DuckDB: the upstream confirms at ordinal 11, and a downstream recorded
+/// reading it at 11 finishes at 12. Ordinals order DuckDB's writes, so the
+/// downstream read that build: its unchanged resubmit is reused, as when
+/// the upstream itself was recorded.
+#[tokio::test]
+async fn a_duckdb_record_at_a_builds_ordinal_read_that_build() {
+    for upstream_recorded in [false, true] {
+        let server = start_server().await;
+        let sc = Scenario::connect(&server).await;
+        let up = "\"db\".\"up\".\"result\"";
+        if upstream_recorded {
+            let stored = sc
+                .record([duckdb_model("up").record(duckdb_ctas_at(11))])
+                .await
+                .expect("record");
+            assert_eq!(stored, 1);
+        } else {
+            sc.build_with(duckdb_model("up"), duckdb_ctas_at(11)).await;
+        }
+        let downstream = duckdb_model("dn")
+            .sql("select id, amount from db.up.result")
+            .no_tables()
+            .upstream(up, 11);
+        let stored = sc
+            .record([downstream.record(duckdb_ctas_at(12))])
+            .await
+            .expect("record");
+        assert_eq!(stored, 1);
+        assert_eq!(
+            sc.verdict(downstream.own_epoch(Some(12))).await,
+            "skip_execution",
+            "upstream recorded: {upstream_recorded}"
         );
     }
 }

@@ -231,15 +231,21 @@ Target relation history, current upstream producers and current copy sources.
 > it names a producer only when the writes identify it: the relation's
 > confirmed writes and the batch's builds at exactly its epoch, as hosted
 > reads a recorded consumer (`databricks_producer_policy.jsonl` entries 39,
-> 44), with every write no epoch places (pending, or confirmed without
-> one). A write the server learned of only after the record's completion
-> epoch may have been in flight during the read and identifies nothing.
-> When all are known and share one logic, that is the producer; the rows
-> are the one write's at the epoch, or unknown (a same-logic data change,
-> which Lag tolerance covers). Otherwise, or with none at the epoch but one
-> later, the producer is unknown (`Producer::Unknown`, a change from every
-> producer, never an External modification); with no write there, later
-> or unplaced, the read saw no recorded write's rows. An input
+> 44, whose producers confirmed minutes before it started). A write names
+> the producer only when shown to precede the read: a granted write whose
+> confirmation the server learned of no later than the record started (its
+> completion epoch less its runtime; a result-only data test has neither),
+> a recorded write, or, on DuckDB, whose ordinals order its writes, any
+> write at the read's ordinal. Other writes at the epoch, and writes no
+> epoch places, may or may not be what was read. With shown writes, the
+> producer is the one logic every shown and possible write shares; the
+> rows are the one shown write's, or unknown (a same-logic data change,
+> which Lag tolerance covers). Otherwise, with only possible writes, or
+> with none at the epoch but one later, the producer is unknown
+> (`Producer::Unknown`, a change from every producer, never an External
+> modification); with no write there, later or unplaced, the read saw no
+> recorded write's rows. A Stand-in is read where its copy froze its rows
+> (the copy's grant). An input
 > recorded without rows (before this amendment) is judged by its epoch.
 Logical UID histories and immutable copy ancestry at a child's submit time
 retain their separate ordering semantics.

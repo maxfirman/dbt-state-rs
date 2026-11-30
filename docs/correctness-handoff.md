@@ -211,9 +211,12 @@ Do not weaken these without new evidence.
   the outdated upstream. A RecordExecutions read names a producer only
   from the writes at exactly its epoch (all of them), as hosted does
   (`databricks_producer_policy.jsonl` 39, 44); otherwise its producer is
-  unknown, never "no build". A history write the server learned of after
-  the record's completion epoch (server clock against warehouse epoch)
-  identifies nothing: clock skew can only cost a rebuild. One overlap rule (`Store::rows_unknown`) covers
+  unknown, never "no build". A granted history write names the producer
+  only if the server learned of its confirmation before the record started
+  (completion epoch less runtime, server clock against warehouse clock:
+  skew can only cost a rebuild); a result-only data test record cannot be
+  placed, so it names only recorded writes. DuckDB ordinals order writes,
+  so there a write at the read's ordinal is the one read. One overlap rule (`Store::rows_unknown`) covers
   a relation reused, read as an upstream, or offered as a copy source. A
   build into an input granted after a build read it, still pending, is
   drift for that build; one granted before the read is not waited for

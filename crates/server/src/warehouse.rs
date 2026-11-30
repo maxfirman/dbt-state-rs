@@ -813,6 +813,16 @@ impl Warehouse {
         self == Self::DuckDb
     }
 
+    /// Whether a relation's epochs order its writes, so a read at a write's
+    /// epoch read that write (#271): DuckDB's evidence ordinals, where every
+    /// known committed build or copy takes the next global ordinal in the
+    /// transaction that writes it (`docs/duckdb-evidence.md`, "Ordering and
+    /// Build age"). Elsewhere an epoch is a wall-clock time a later write
+    /// can report too.
+    pub(crate) fn epochs_order_writes(self) -> bool {
+        self == Self::DuckDb
+    }
+
     /// Whether a copy's own relation is read as the copy's despite a build
     /// into it that is pending, granted before or after the copy (#271).
     /// Hosted Databricks reuses such a copy: after a build into the

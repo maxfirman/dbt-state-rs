@@ -215,7 +215,11 @@ copy whose source was replaced before it confirmed, records relative to
 an in-flight first build, a build of other logic after an acknowledged
 record or pending within Lag tolerance, records over same-logic builds in
 either order, a data-test pass read through a copy before a pending
-source build, a seed source with a pending load, and on Databricks a
+source build, a seed source with a pending load, records placed against a
+build confirmed during the downstream's run, a late same-logic
+confirmation within Lag tolerance, a recorded data-test run that cannot
+be placed, a run over a frozen copy, a DuckDB record at a build's
+ordinal, and on Databricks a
 pending competing copy, a source replaced at a
 lower epoch, a same-epoch rebuild of the source's input before
 registration, an ordinary build overlapping a copy, and an overlapped
