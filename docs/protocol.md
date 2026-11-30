@@ -814,7 +814,9 @@ When the fallback applies:
   own schema, with each database or schema value it reads
   (`CURRENT_DATABASE()`, `CURRENT_SCHEMA()`, the session `SYS_CONTEXT`),
   none when the request omits it; Time Travel and any other non-clock
-  context function or session variable have none;
+  context function or session variable have none, nor does any call of a
+  function other than a Snowflake built-in reading only its arguments
+  (#272);
   `executions.node_binding_hash`), every base
   relation it reads must be reported by both, and a read of the submit's own
   Target relation is never copied (#264, ADR 0007 "Result copy over

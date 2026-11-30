@@ -96,7 +96,8 @@ cargo clippy --workspace --all-targets --features fuzz -- -D warnings   # CI lin
      chain) recorded the inputs the submit reads, each by name or as its
      Stand-in at the exact recorded epoch, and on Snowflake the submit has
      that build's Physical binding (each reference resolved to the relation
-     it reads); it is then judged like a Reuse candidate, and an existing
+     it reads; a user function call, which no request describes, has
+     none, #272); it is then judged like a Reuse candidate, and an existing
      copy is revalidated the same way before reuse (#264, ADR 0007). A
      client-requested copy (RegisterClone) is reused only over the inputs of
      the build it holds, bound as that build's, at its recorded epochs,
