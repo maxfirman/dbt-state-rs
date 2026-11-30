@@ -1182,3 +1182,73 @@ async fn a_pending_seed_copy_over_a_load_blocks_its_reuse() {
         "B while the copy is pending",
     );
 }
+
+/// Dev's seed table holds a copy of prod's A load; then a copy of ci's B
+/// load is granted over it. Until that copy confirms, the table may hold
+/// B: A's resubmit is not reused (#271).
+#[tokio::test]
+async fn a_pending_seed_copy_over_a_seed_copy_blocks_its_reuse() {
+    let db = TestDatabase::new("submit_decision").await;
+    let state = db.state(false).await;
+    let store = &state.store;
+    load(store, environment_seed("prod").values("a"), BUILT).await;
+    load(store, environment_seed("ci").values("b"), BUILT).await;
+    let SubmitOutcome::Copy { ids, .. } =
+        submit_values(store, environment_seed("dev").values("a")).await
+    else {
+        panic!("A is copied into dev");
+    };
+    confirm(store, &ids, BUILT + 1).await;
+    let resubmit_a = || {
+        environment_seed("dev")
+            .values("a")
+            .own_epoch(Some(BUILT + 1))
+    };
+    let before = submit_values(store, resubmit_a()).await;
+    assert!(
+        matches!(before, SubmitOutcome::Skip { .. }),
+        "A before the second copy: {before:?}"
+    );
+    let outcome = submit_values(
+        store,
+        environment_seed("dev")
+            .values("b")
+            .own_epoch(Some(BUILT + 1)),
+    )
+    .await;
+    assert!(
+        matches!(outcome, SubmitOutcome::Copy { .. }),
+        "B is copied over A: {outcome:?}"
+    );
+    let after = submit_values(store, resubmit_a()).await;
+    assert!(
+        !matches!(after, SubmitOutcome::Skip { .. }),
+        "A while B's copy is pending: {after:?}"
+    );
+}
+
+/// Dev's seed table holds B with a copy of A pending over it: it is no
+/// source for ci's B, which is loaded (#271).
+#[tokio::test]
+async fn a_seed_table_with_a_pending_copy_is_no_copy_source() {
+    let db = TestDatabase::new("submit_decision").await;
+    let state = db.state(false).await;
+    let store = &state.store;
+    load(store, environment_seed("prod").values("a"), BUILT).await;
+    load(store, environment_seed("dev").values("b"), BUILT + 1).await;
+    let outcome = submit_values(
+        store,
+        environment_seed("dev")
+            .values("a")
+            .own_epoch(Some(BUILT + 1)),
+    )
+    .await;
+    assert!(
+        matches!(outcome, SubmitOutcome::Copy { .. }),
+        "A is copied over B: {outcome:?}"
+    );
+    expect_load(
+        submit_values(store, environment_seed("ci").values("b")).await,
+        "ci's B is not copied from dev",
+    );
+}

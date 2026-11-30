@@ -495,10 +495,13 @@ async fn crafted_controls_build_safely_and_render_the_hosted_rand_shape() {
         let req: qc::SubmitEnrichedSqlRequest =
             serde_json::from_value(entry["request"].clone()).unwrap();
         let response = sc.submit(req).await;
-        let expected = if matches!(cases, 0 | 7) {
-            "skip_execution"
-        } else {
-            "ready_to_execute"
+        // The repeat follows six probe builds into the copy's relation, left
+        // pending: the relation may hold their rows, so the copy is not
+        // reused but copied again (#271).
+        let expected = match cases {
+            0 => "skip_execution",
+            7 => "ready_to_clone",
+            _ => "ready_to_execute",
         };
         assert_eq!(
             support::scenario::variant(&response),
@@ -506,13 +509,10 @@ async fn crafted_controls_build_safely_and_render_the_hosted_rand_shape() {
             "control{cases}"
         );
         let value = serde_json::to_value(&response).unwrap();
-        if matches!(cases, 0 | 7) {
-            let runtime = value["response"][expected]["execution_runtime_ms"].clone();
-            if cases == 0 {
-                baseline_runtime = Some(runtime);
-            } else {
-                assert_eq!(Some(runtime), baseline_runtime);
-            }
+        if cases == 0 {
+            baseline_runtime = Some(value["response"][expected]["execution_runtime_ms"].clone());
+        } else if cases == 7 {
+            assert!(baseline_runtime.is_some());
         } else {
             assert_eq!(
                 value["response"][expected]["explained_decision"]["decision"],
@@ -711,6 +711,12 @@ async fn analyzed_full_dependency_bindings_retain_context_and_definition() {
     }
     built.request_id = sc.execute_id(src).await;
     assert!(sc.try_confirm(built).await.unwrap().success);
+    // The copy first: a probe's pending build into the target would leave
+    // the copy's rows unknown (#271).
+    copied.request_id = sc.expect_clone(target.clone()).await.request_id;
+    let epoch = copied.last_modified_epoch;
+    assert!(sc.try_confirm(copied).await.unwrap().success);
+    sc.expect_skip(after_copy(target.clone(), epoch)).await;
     for fault in [
         "swap",
         "context",
@@ -741,12 +747,12 @@ async fn analyzed_full_dependency_bindings_retain_context_and_definition() {
             "cycle" => changed.query_dependencies[0].query = "SELECT n FROM cdo.views.a".into(),
             _ => unreachable!(),
         }
-        assert_eq!(sc.verdict(changed).await, "ready_to_execute", "{fault}");
+        assert_eq!(
+            sc.verdict(after_copy(changed, epoch)).await,
+            "ready_to_execute",
+            "{fault}"
+        );
     }
-    copied.request_id = sc.expect_clone(target.clone()).await.request_id;
-    let epoch = copied.last_modified_epoch;
-    assert!(sc.try_confirm(copied).await.unwrap().success);
-    sc.expect_skip(after_copy(target, epoch)).await;
 }
 
 #[tokio::test]

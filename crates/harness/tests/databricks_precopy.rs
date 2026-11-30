@@ -308,7 +308,18 @@ async fn native_confirmed_copy_adopts_exact_source_identity_and_inputs() {
         .unwrap();
     let adopter: qc::SubmitEnrichedSqlRequest =
         serde_json::from_value(rows[4].request.clone()).unwrap();
-    sc.expect_execute(adopter.clone()).await;
+    // Before the copy confirms it is not adopted. On its own server: the
+    // pending build would leave the copy's rows unknown (#271).
+    {
+        let server = support::start_server().await;
+        let unconfirmed = Scenario::connect(&server)
+            .await
+            .org(support::captured_org(&rows[0]));
+        source(&unconfirmed, &rows).await;
+        let req: qc::CloneRequest = serde_json::from_value(rows[2].request.clone()).unwrap();
+        unconfirmed.register_clone(req).await.unwrap();
+        unconfirmed.expect_execute(adopter.clone()).await;
+    }
     let mut confirmation: qc::ConfirmExecutionRequest =
         serde_json::from_value(rows[3].request.clone()).unwrap();
     confirmation.request_id = ready.request_id;
@@ -809,7 +820,6 @@ async fn shared_analyzed_merge_and_check_snapshot_adopt_then_rebuild() {
         );
         let mut wrong_binding = adopter.clone();
         wrong_binding.sql = wrong_binding.sql.replace(&input, &collision);
-        sc.expect_execute(wrong_binding).await;
         let original: qc::ConfirmExecutionRequest =
             serde_json::from_value(rows[1].request.clone()).unwrap();
         assert_eq!(response.execution_runtime_ms, original.execution_runtime_ms);
@@ -825,6 +835,9 @@ async fn shared_analyzed_merge_and_check_snapshot_adopt_then_rebuild() {
             sc.expect_skip(adopter.clone()).await.execution_runtime_ms,
             original.execution_runtime_ms
         );
+        // After the copy's reuse: its pending build leaves the copy's rows
+        // unknown (#271).
+        sc.expect_execute(wrong_binding).await;
         adopter.tables[0].last_modified_epoch = confirmation.last_modified_epoch.map(|e| e - 1);
         let id = sc.execute_id(adopter.clone()).await;
         confirmation.request_id = id;
@@ -1198,4 +1211,43 @@ async fn an_overlapped_build_is_no_copy_source() {
         }
     }
     sc.expect_execute(at_third).await;
+}
+
+/// Dev's ordinary build over another input is granted before a copy of
+/// prod's build is registered into the same relation, and confirms 1 ms
+/// below the copy's epoch: the copy is current, but may hold the build's
+/// rows, so the copy's SQL rebuilds (#271).
+#[tokio::test]
+async fn a_copy_overlapped_by_an_earlier_reported_build_is_not_reused() {
+    let rows = entries();
+    let server = support::start_server().await;
+    let sc = Scenario::connect(&server)
+        .await
+        .org(support::captured_org(&rows[0]));
+    source(&sc, &rows).await;
+    let adopter: qc::SubmitEnrichedSqlRequest =
+        serde_json::from_value(rows[4].request.clone()).unwrap();
+    let mut over_other = adopter.clone();
+    over_other.sql = over_other.sql.replace("`inputs`", "`other_inputs`");
+    for table in &mut over_other.tables {
+        table.name = table.name.replace("`inputs`", "`other_inputs`");
+    }
+    let ordinary = sc.execute_id(over_other).await;
+    let req: qc::CloneRequest = serde_json::from_value(rows[2].request.clone()).unwrap();
+    let ready = sc
+        .register_clone(req)
+        .await
+        .unwrap()
+        .ready_to_clone
+        .unwrap();
+    let mut confirmation: qc::ConfirmExecutionRequest =
+        serde_json::from_value(rows[3].request.clone()).unwrap();
+    confirmation.request_id = ready.request_id;
+    let copied_at = confirmation.last_modified_epoch.unwrap();
+    assert!(sc.try_confirm(confirmation.clone()).await.unwrap().success);
+    let mut built = confirmation;
+    built.request_id = ordinary;
+    built.last_modified_epoch = Some(copied_at - 1);
+    assert!(sc.try_confirm(built).await.unwrap().success);
+    sc.expect_execute(adopter).await;
 }

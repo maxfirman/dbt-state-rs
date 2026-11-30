@@ -1128,6 +1128,10 @@ pub(crate) fn upstream_freshness<'a>(
         let first_recorded = recorded.next();
         let ambiguous_recorded = recorded.next().is_some();
         let recorded_epoch = first_recorded.and_then(|t| t.last_modified_epoch);
+        let producer_changed = match (first_recorded.map(|t| &t.producer), &current.producer) {
+            (Some(Producer::Unrecorded) | None, _) | (_, Producer::Unrecorded) => false,
+            (Some(recorded), current) => recorded != current,
+        };
         let (is_drift, unprovable) = match (
             current.last_modified_epoch,
             recorded_epoch,
@@ -1141,18 +1145,17 @@ pub(crate) fn upstream_freshness<'a>(
             }
             // The input holds other rows than the build read (#271), or
             // which rows either held is unknown: its rows changed, whatever
-            // epoch it reports.
+            // epoch it reports. A changed producer already rebuilds, and its
+            // freshness is rendered by epoch (lag_copy_candidates entry 82).
             (Some(_), Some(_), false)
-                if first_recorded.is_some_and(|recorded| !recorded.held.admits(current.held)) =>
+                if !producer_changed
+                    && first_recorded
+                        .is_some_and(|recorded| !recorded.held.admits(current.held)) =>
             {
                 (true, false)
             }
             (Some(cur), Some(rec), false) => (cur > rec, false),
             _ => (true, true),
-        };
-        let producer_changed = match (first_recorded.map(|t| &t.producer), &current.producer) {
-            (Some(Producer::Unrecorded) | None, _) | (_, Producer::Unrecorded) => false,
-            (Some(recorded), current) => recorded != current,
         };
         if is_drift {
             drifted += 1;

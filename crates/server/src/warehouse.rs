@@ -813,6 +813,16 @@ impl Warehouse {
         self == Self::DuckDb
     }
 
+    /// Whether a copy's own relation is read as the copy's despite a write
+    /// to it pending since before the copy was granted (#271). Hosted
+    /// Databricks reuses such a copy: it granted a build into the
+    /// destination that was never confirmed, then a Result copy into it,
+    /// and reused the copy (`databricks_copy_recovery.jsonl` entries 38, 43,
+    /// 50). A write granted after the copy still counts.
+    pub(crate) fn copy_outlasts_earlier_pending_writes(self) -> bool {
+        self == Self::Databricks
+    }
+
     /// Whether the namespace logic identity abstracts physical schemas, so
     /// the same model can be reused across environments.
     pub fn supports_namespace_reuse(self) -> bool {

@@ -54,8 +54,8 @@ impl InputTable {
 }
 
 /// Which recorded execution's rows an input relation held when it was read
-/// (#271). Stored with each input as `"held": <executions.id> | null`;
-/// inputs recorded before #271 have no key.
+/// (#271). Stored with each input as `"held"` ([`StoredHeldRows`]); inputs
+/// recorded before #271 have no key.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum HeldRows {
     /// Not recorded: the input is judged by its epoch and producer alone.
@@ -65,8 +65,12 @@ pub enum HeldRows {
     /// build it holds (`Store::held_build`), or the copy itself when that
     /// build is unknown.
     Of(i64),
+    /// No recorded write's: a source, or an External modification (the
+    /// producer is `NoBuild`).
+    NoWrite,
     /// Unknown: another write may have replaced them, or a recorded read
-    /// matches more than one write. Never the rows any input holds now.
+    /// matches more than one write or none it can tell apart. Never the
+    /// rows any input holds now.
     Unknown,
 }
 
@@ -81,25 +85,53 @@ impl HeldRows {
         match (self, current) {
             (Self::Unrecorded, _) => true,
             (Self::Of(read), Self::Of(now)) => read == now,
+            (Self::NoWrite, Self::NoWrite) => true,
             _ => false,
         }
     }
 }
 
+/// How [`HeldRows`] is stored: `<executions.id>`, `"none"` or `"unknown"`.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum StoredHeldRows {
+    Of(i64),
+    Tag(String),
+}
+
 impl Serialize for HeldRows {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
-            Self::Of(id) => s.serialize_some(id),
-            Self::Unrecorded | Self::Unknown => s.serialize_none(),
+            Self::Of(id) => StoredHeldRows::Of(*id),
+            Self::NoWrite => StoredHeldRows::Tag("none".into()),
+            Self::Unrecorded | Self::Unknown => StoredHeldRows::Tag("unknown".into()),
         }
+        .serialize(s)
     }
 }
 
 impl<'de> Deserialize<'de> for HeldRows {
-    /// Only called when the key is present (`#[serde(default)]` covers absent).
+    /// Only called when the key is present (`#[serde(default)]` covers
+    /// absent). Any other value is unknown.
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        Ok(Option::<i64>::deserialize(d)?.map_or(Self::Unknown, Self::Of))
+        Ok(match Option::<StoredHeldRows>::deserialize(d)? {
+            Some(StoredHeldRows::Of(id)) => Self::Of(id),
+            Some(StoredHeldRows::Tag(tag)) if tag == "none" => Self::NoWrite,
+            _ => Self::Unknown,
+        })
     }
+}
+
+/// The writes of a relation a historical read may have seen
+/// ([`Store::writes_read_at`]).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WritesReadAt {
+    /// The confirmed writes at exactly the read's epoch.
+    pub at: Vec<ExecutionRow>,
+    /// A confirmed write at a later epoch exists.
+    pub later: bool,
+    /// A write no epoch places exists: pending, or confirmed without one.
+    pub unplaced: bool,
 }
 
 /// The recorded build whose result an input relation held when it was read:
@@ -807,7 +839,7 @@ impl Store {
                           )
                           -- Nor a confirmed copy into the source whose order
                           -- with its current build the write order does not
-                          -- establish (`Store::overlapping_copy`, #271).
+                          -- establish (`Store::rows_unknown`, #271).
                           AND NOT EXISTS (
                               SELECT 1 FROM executions c
                               WHERE c.org_id = pending_copy.org_id

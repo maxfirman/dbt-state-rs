@@ -2177,3 +2177,184 @@ async fn a_tolerated_same_epoch_upstream_rebuild_is_described_as_stale() {
         );
     }
 }
+
+/// Copy prod's downstream, built at `built`, into dev; dev's submit of it
+/// over prod's upstream at `up_epoch`, within `tolerance_seconds`.
+async fn dev_verdict_over(
+    sc: &Scenario,
+    built: i64,
+    up_epoch: i64,
+    tolerance_seconds: i64,
+) -> &'static str {
+    let copy = register(sc, ExecutionType::Merge, "SM", "SM", built).await;
+    assert!(sc.confirm(&copy, transient_at(COPY_EPOCH)).await);
+    sc.verdict(
+        downstream(
+            ExecutionType::Merge,
+            DEV_SCHEMA,
+            "SM",
+            &relation(PROD_SCHEMA, "UP"),
+            up_epoch,
+            Some(COPY_EPOCH),
+        )
+        .tolerance_seconds(tolerance_seconds),
+    )
+    .await
+}
+
+/// A record of prod's downstream, which read prod's upstream while no
+/// recorded build had written it and finished before the upstream's first
+/// build, arrives before or after that build. The build cannot be what it
+/// read: either way the upstream's producer changed since, and dev's copy
+/// of the downstream rebuilds, even within Lag tolerance.
+#[tokio::test]
+async fn a_late_record_does_not_read_a_later_first_build() {
+    for recorded_first in [true, false] {
+        let server = start_server().await;
+        let sc = Scenario::connect(&server).await.at(NOW);
+        let read = INPUT_EPOCH + 5;
+        let finished = INPUT_EPOCH + 10;
+        let record = || async {
+            let stored = sc
+                .record([downstream(
+                    ExecutionType::Merge,
+                    PROD_SCHEMA,
+                    "SM",
+                    &relation(PROD_SCHEMA, "UP"),
+                    read,
+                    None,
+                )
+                .record(transient_at(finished))])
+                .await
+                .expect("record");
+            assert_eq!(stored, 1);
+        };
+        if recorded_first {
+            record().await;
+        }
+        sc.build(upstream(PROD_SCHEMA, "UP"), PROD_UP_EPOCH).await;
+        if !recorded_first {
+            record().await;
+        }
+        assert_eq!(
+            dev_verdict_over(&sc, finished, PROD_UP_EPOCH, 1_000_000).await,
+            "ready_to_execute",
+            "recorded first: {recorded_first}"
+        );
+    }
+}
+
+/// Prod's downstream, recorded reading its upstream's build at its epoch,
+/// arrives before or after a same-SQL rebuild of the upstream over newer
+/// input data that reports an epoch 100 ms earlier. Either way it read the
+/// first build, so at zero Lag tolerance dev's copy of it rebuilds.
+#[tokio::test]
+async fn a_record_over_an_earlier_reported_rebuild_read_the_first_build() {
+    for recorded_first in [true, false] {
+        let server = start_server().await;
+        let sc = Scenario::connect(&server).await.at(NOW);
+        sc.build(upstream(PROD_SCHEMA, "UP"), PROD_UP_EPOCH).await;
+        let record = || async {
+            let stored = sc
+                .record([prod_downstream().record(transient_at(PROD_DN_EPOCH))])
+                .await
+                .expect("record");
+            assert_eq!(stored, 1);
+        };
+        if recorded_first {
+            record().await;
+        }
+        rebuild_prod_upstream(&sc, PROD_UP_EPOCH - 100).await;
+        if !recorded_first {
+            record().await;
+        }
+        assert_eq!(
+            dev_verdict_over(&sc, PROD_DN_EPOCH, PROD_UP_EPOCH - 100, 0).await,
+            "ready_to_execute",
+            "recorded first: {recorded_first}"
+        );
+    }
+}
+
+/// Prod's upstream is written at one epoch by A, (with the control
+/// without it) A again, and then by B, of other SQL; prod's downstream is
+/// recorded reading it at that epoch. Which producer it read is unknown,
+/// so when the upstream is rebuilt as A, the downstream rebuilds, even
+/// within Lag tolerance.
+#[tokio::test]
+async fn a_record_over_writes_of_two_producers_at_one_epoch_names_neither() {
+    for twice in [false, true] {
+        let server = start_server().await;
+        let sc = Scenario::connect(&server).await.at(NOW);
+        let sql = |marker: &str| {
+            format!("select id, v, '{marker}' as m from CDO_DEMO_DB.prod_state_demo.in_up")
+        };
+        sc.build(upstream(PROD_SCHEMA, "UP").sql(&sql("a")), PROD_UP_EPOCH)
+            .await;
+        if twice {
+            let again = sc
+                .execute_id(
+                    upstream(PROD_SCHEMA, "UP")
+                        .sql(&sql("a"))
+                        .upstream(&relation(PROD_SCHEMA, "IN_UP"), INPUT_EPOCH + 1)
+                        .own_epoch(Some(PROD_UP_EPOCH)),
+                )
+                .await;
+            assert!(sc.confirm(&again, transient_at(PROD_UP_EPOCH)).await);
+        }
+        for marker in ["b", "a"] {
+            let write = sc
+                .execute_id(
+                    upstream(PROD_SCHEMA, "UP")
+                        .sql(&sql(marker))
+                        .own_epoch(Some(PROD_UP_EPOCH)),
+                )
+                .await;
+            assert!(sc.confirm(&write, transient_at(PROD_UP_EPOCH)).await);
+            if marker == "b" {
+                let stored = sc
+                    .record([prod_downstream().record(transient_at(PROD_DN_EPOCH))])
+                    .await
+                    .expect("record");
+                assert_eq!(stored, 1);
+            }
+        }
+        assert_eq!(
+            sc.verdict(
+                prod_downstream()
+                    .own_epoch(Some(PROD_DN_EPOCH))
+                    .tolerance_seconds(1_000_000)
+            )
+            .await,
+            "ready_to_execute",
+            "A twice: {twice}"
+        );
+    }
+}
+
+/// Prod's downstream reads an upstream no recorded build wrote; then a copy
+/// of dev's upstream is granted into it. While the copy is pending the
+/// upstream may hold its rows: at zero Lag tolerance dev's copy of the
+/// downstream rebuilds.
+#[tokio::test]
+async fn a_pending_copy_into_an_unmanaged_upstream_is_a_change() {
+    let server = start_server().await;
+    let sc = Scenario::connect(&server).await.at(NOW);
+    sc.build_with(prod_downstream(), transient_at(PROD_DN_EPOCH))
+        .await;
+    sc.build(upstream(DEV_SCHEMA, "UP"), DEV_UP_EPOCH).await;
+    sc.register_clone(
+        demo::copy(&relation(DEV_SCHEMA, "UP"), &relation(PROD_SCHEMA, "UP"))
+            .execution_type(ExecutionType::Full)
+            .source_epoch(DEV_UP_EPOCH - 379)
+            .label("dbt_node_unique_id", "model.jaffle_shop.up"),
+    )
+    .await
+    .expect("RegisterClone")
+    .ready_to_clone
+    .expect("the copy is granted");
+    assert_eq!(
+        dev_verdict_over(&sc, PROD_DN_EPOCH, PROD_UP_EPOCH, 0).await,
+        "ready_to_execute"
+    );
+}

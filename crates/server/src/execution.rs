@@ -582,15 +582,17 @@ fn batch_builds(
 
 /// Which write each input of a recorded execution read (#271, ADR 0007). A
 /// record has no grant, and may arrive after later writes of its inputs,
-/// so its read is placed by its epoch alone, among the relation's
-/// confirmed writes in State history and the batch's builds: the write with
-/// the least epoch not earlier than the read. Its producer and the rows it
-/// held both come from that one write. Two writes at that epoch, or a
-/// write of the relation no epoch places (pending, or confirmed without
-/// one), leave the rows read unknown; a producer then needs every such
-/// write to share its logic. A read later than every write, or at an
-/// unknown epoch, read no recorded build, as a later submit would also
-/// conclude ([`Producer::of`]).
+/// so a read names a producer only when the writes identify it: the
+/// relation's confirmed writes in State history and the batch's builds at
+/// exactly the read's epoch. One such write gives the producer and the
+/// rows read. Several give the producer they share (none when they
+/// differ), and unknown rows. With none at that epoch, the read saw no
+/// recorded write's rows (a source, or an External modification), unless a
+/// write at a later epoch could account for it, a client reporting a
+/// write's epoch slightly early: then which it read is unknown. A write no
+/// epoch places (pending, or confirmed without one) leaves the rows unknown
+/// too. A read at an unknown epoch read no recorded build, as a later
+/// submit would also conclude ([`Producer::of`]).
 async fn resolve_recorded_reads(
     store: &Store,
     evidence: &mut ExecutionEvidence,
@@ -607,40 +609,47 @@ async fn resolve_recorded_reads(
         .filter(|t| t.name != target)
     {
         input.producer = Producer::NoBuild;
-        input.held = HeldRows::Unrecorded;
+        input.held = HeldRows::NoWrite;
         let Some(read) = input.last_modified_epoch else {
             continue;
         };
-        let (history, unplaced) = store
+        let history = store
             .writes_read_at(&org_id, &input.name, namespace.as_deref(), &dialect, read)
             .await?;
-        let mut writes: Vec<(i64, String, HeldRows)> = Vec::new();
-        for write in &history {
+        let mut at: Vec<(String, HeldRows)> = Vec::new();
+        for write in &history.at {
             let held = crate::submit_decision::held_by(store, &org_id, write).await?;
-            if let Some(built) = write.last_modified_epoch {
-                writes.push((built, write.producer_identity(), held));
-            }
+            at.push((write.producer_identity(), held));
         }
+        let (mut later, mut unplaced) = (history.later, history.unplaced);
         for (identity, built, id) in batch
             .get(&(input.name.clone(), scope.clone()))
             .into_iter()
             .flatten()
         {
-            if let Some(built) = built.filter(|built| *built >= read) {
-                writes.push((built, identity.clone(), HeldRows::Of(*id)));
+            match built {
+                Some(built) if *built == read => at.push((identity.clone(), HeldRows::Of(*id))),
+                Some(built) if *built > read => later = true,
+                Some(_) => {}
+                None => unplaced = true,
             }
         }
-        let Some(least) = writes.iter().map(|(built, _, _)| *built).min() else {
-            continue;
-        };
-        writes.retain(|(built, _, _)| *built == least);
-        let identity = writes[0].1.clone();
-        if writes.iter().all(|(_, logic, _)| *logic == identity) {
-            input.producer = Producer::Build(identity);
-            input.held = match writes.as_slice() {
-                [(_, _, held)] if !unplaced => *held,
-                _ => HeldRows::Unknown,
-            };
+        match at.as_slice() {
+            [] => {
+                if later || unplaced {
+                    input.held = HeldRows::Unknown;
+                }
+            }
+            [(identity, held)] => {
+                input.producer = Producer::Build(identity.clone());
+                input.held = if unplaced { HeldRows::Unknown } else { *held };
+            }
+            [(identity, _), rest @ ..] => {
+                if rest.iter().all(|(other, _)| other == identity) {
+                    input.producer = Producer::Build(identity.clone());
+                }
+                input.held = HeldRows::Unknown;
+            }
         }
     }
     Ok(())

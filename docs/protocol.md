@@ -1380,10 +1380,12 @@ Lifecycle:
   build it holds, or the copy when that build is unknown), or that its rows
   were unknown: an input that holds other rows since, or unknown ones, is
   upstream drift whatever epoch it reports, also read through a copy. A
-  RecordExecutions read is placed by its epoch, and a tie leaves its rows
-  unknown. An ordinary build or seed load with a copy into its relation
-  pending, or overlapping it, is not reused, on every Warehouse, and is no
-  Databricks copy source (#271,
+  RecordExecutions read names a producer only from the writes at exactly
+  its epoch. A relation reused, read as an upstream or offered as a copy
+  source passes one overlap rule: a build with a copy into its relation
+  pending, or overlapping it, and a copy with another write after it (on
+  Databricks, not one pending since before the copy) hold unknown rows
+  (#271,
   [ADR 0007](adr/0007-lag-tolerance-and-upstream-producers.md#physical-completion-ordering-and-unknown-epochs)).
   Reuse of the relation's own build, its upstream producer for a consumer,
   and the build a copy of it holds all follow this order.

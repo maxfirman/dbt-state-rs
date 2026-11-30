@@ -922,11 +922,25 @@ pub(crate) async fn resolve_producers(
     {
         let build = builds.get(&input.name);
         input.producer = Producer::of(build, input.last_modified_epoch);
+        // Which rows it holds, by the one overlap rule for a relation
+        // (`Store::rows_unknown`, #271).
         input.held = match build {
             Some(build) if matches!(input.producer, Producer::Build(_)) => {
                 held_by(store, &evidence.org_id, build).await?
             }
-            _ => HeldRows::Unrecorded,
+            Some(build) if store.rows_unknown(&evidence.org_id, build).await? => HeldRows::Unknown,
+            None if store
+                .pending_copy_to(
+                    &evidence.org_id,
+                    &input.name,
+                    execution::non_blank_namespace(evidence.table_namespace.as_deref()),
+                    &evidence.dialect,
+                )
+                .await? =>
+            {
+                HeldRows::Unknown
+            }
+            _ => HeldRows::NoWrite,
         };
     }
     evidence.inputs_without_state = names
@@ -937,36 +951,29 @@ pub(crate) async fn resolve_producers(
 }
 
 /// Which recorded execution's rows `current`, a relation's current state,
-/// holds (#271): its own, when it is a build and no copy into the relation
-/// may have written after it ([`Store::overlapping_copy`]); for a copy, the
+/// holds (#271): unknown when the relation may hold other rows
+/// ([`Store::rows_unknown`]); else its own for a build, and for a copy the
 /// build it was copied from ([`Store::held_build`]), or the copy's own when
-/// that build is unknown, unless another write to the relation may have
-/// come after the copy ([`copy_overwritten`]). Otherwise unknown.
+/// that build is unknown.
 pub(crate) async fn held_by(
     store: &Store,
     org_id: &str,
     current: &ExecutionRow,
 ) -> sqlx::Result<HeldRows> {
-    if current.clone_source_table.is_none() {
-        return Ok(if store.overlapping_copy(org_id, current).await? {
-            HeldRows::Unknown
-        } else {
-            HeldRows::Of(current.id)
-        });
-    }
-    if copy_overwritten(store, org_id, current).await? {
+    if store.rows_unknown(org_id, current).await? {
         return Ok(HeldRows::Unknown);
+    }
+    if current.clone_source_table.is_none() {
+        return Ok(HeldRows::Of(current.id));
     }
     let held = store.held_build(org_id, current.clone()).await?;
     Ok(HeldRows::Of(held.map_or(current.id, |held| held.id)))
 }
 
-/// Refuse an ordinary build that is the reuse candidate at Reuse
-/// qualification when a copy into its Target relation may have written
-/// after it ([`Store::overlapping_copy`], #271): it is current by its epoch,
-/// but the relation may hold the copy's rows. A data test has no Target
-/// relation.
-async fn refuse_if_a_copy_may_follow(
+/// Refuse the reuse candidate at Reuse qualification when its Target
+/// relation may hold other rows ([`Store::rows_unknown`], #271): it is
+/// current by its epoch, but another write may have replaced its rows.
+async fn refuse_if_rows_unknown(
     store: &Store,
     org_id: &str,
     selection: &mut reuse_candidate::Selection,
@@ -974,9 +981,7 @@ async fn refuse_if_a_copy_may_follow(
     let Some(candidate) = selection.candidate.as_ref() else {
         return Ok(false);
     };
-    let refused = candidate.clone_source_table.is_none()
-        && !candidate.target_table.is_empty()
-        && store.overlapping_copy(org_id, candidate).await?;
+    let refused = store.rows_unknown(org_id, candidate).await?;
     if refused {
         selection.refuse_unproven_copy();
     }
@@ -1034,7 +1039,7 @@ pub async fn submit_values(
         .await?;
     let latest = current.clone();
     let mut selection = reuse_candidate::for_seed(req, &evidence, current)?;
-    refuse_if_a_copy_may_follow(store, org_id, &mut selection).await?;
+    refuse_if_rows_unknown(store, org_id, &mut selection).await?;
     let mut refused_copy = None;
     if let Some(target) = result_copy::seed_copy_target(req, &selection, latest.as_ref()) {
         match seed_copy_fallback(store, org_id, req, &evidence, target).await? {
@@ -1203,8 +1208,14 @@ async fn seed_copy_source(
             )
             .await?;
         let read = page.len() as i64;
-        if let Some(candidate) = page.into_iter().find(|c| lookup.admits(&c.target_table)) {
-            return Ok(Some(candidate));
+        for candidate in page.into_iter().filter(|c| lookup.admits(&c.target_table)) {
+            // A load whose table may hold other rows is no source (#271).
+            let current = store.execution_by_id(org_id, candidate.id).await?;
+            if let Some(current) = current {
+                if !store.rows_unknown(org_id, &current).await? {
+                    return Ok(Some(candidate));
+                }
+            }
         }
         if read < COPY_CANDIDATE_LIMIT {
             return Ok(None);
@@ -1321,7 +1332,7 @@ async fn revalidate_copy_candidate(
     evidence: &ExecutionEvidence,
     selection: &mut reuse_candidate::Selection,
 ) -> sqlx::Result<Option<JudgedCopy>> {
-    if refuse_if_a_copy_may_follow(store, org_id, selection).await? {
+    if refuse_if_rows_unknown(store, org_id, selection).await? {
         return Ok(None);
     }
     let Some(candidate) = selection.candidate.as_ref() else {

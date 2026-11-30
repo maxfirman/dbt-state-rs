@@ -205,7 +205,10 @@ one order epoch in both delivery orders, superseded builds keeping their
 order, RecordExecutions consumers over a batch build and late records over
 a same-epoch rebuild, a copy granted into the upstream read, a replaced
 copy of unknown origin, the stale description within Lag tolerance, a
-pending seed copy over a load, and on Databricks a source replaced at a
+pending seed copy over a load or over a seed copy, a seed table with a
+pending copy as a source, records before and after a first build or an
+earlier-reported rebuild, records over two producers at one epoch, a
+pending copy into an unmanaged upstream, and on Databricks a source replaced at a
 lower epoch, a same-epoch rebuild of the source's input before
 registration, an ordinary build overlapping a copy, and an overlapped
 build as a copy source.
