@@ -232,12 +232,16 @@ Target relation history, current upstream producers and current copy sources.
 > confirmed writes and the batch's builds at exactly its epoch, as hosted
 > reads a recorded consumer (`databricks_producer_policy.jsonl` entries 39,
 > 44, whose producers confirmed minutes before it started). A write names
-> the producer only when shown to precede the read: a granted write whose
-> confirmation the server learned of no later than the record started (its
-> completion epoch less its runtime; a result-only data test has neither),
-> a recorded write, or, on DuckDB, whose ordinals order its writes, any
-> write at the read's ordinal. Other writes at the epoch, and writes no
-> epoch places, may or may not be what was read. With shown writes, the
+> the producer only when shown to precede the read: it completed no later
+> than the record started (completion epoch less runtime; a result-only
+> data test has neither), and, granted, the server learned of its
+> confirmation before then by the warehouse's clock and by its own (the
+> record's receipt less its runtime), whether it was granted or recorded,
+> in history or in the batch; on DuckDB, whose ordinals order its writes,
+> a write at the read's ordinal is the one read and no other supplied it.
+> Other writes at the epoch, writes no epoch places, and writes at a later
+> epoch up to the record's completion (a metadata epoch can trail the
+> write it shows) may or may not be what was read. With shown writes, the
 > producer is the one logic every shown and possible write shares; the
 > rows are the one shown write's, or unknown (a same-logic data change,
 > which Lag tolerance covers). Otherwise, with only possible writes, or
@@ -245,7 +249,9 @@ Target relation history, current upstream producers and current copy sources.
 > (`Producer::Unknown`, a change from every producer, never an External
 > modification); with no write there, later or unplaced, the read saw no
 > recorded write's rows. A Stand-in is read where its copy froze its rows
-> (the copy's grant). An input
+> (the copy's grant): a build pending at a recorded read and granted after
+> that point may have supplied rows the copy does not hold, as a build
+> granted after a recorded read may have replaced them. An input
 > recorded without rows (before this amendment) is judged by its epoch.
 Logical UID histories and immutable copy ancestry at a child's submit time
 retain their separate ordering semantics.

@@ -150,6 +150,17 @@ impl<'de> Deserialize<'de> for HeldRows {
     }
 }
 
+/// The writes of a relation a historical read may have seen
+/// ([`Store::writes_read_at`]).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WritesReadAt {
+    pub at: Vec<ExecutionRow>,
+    pub later: Vec<ExecutionRow>,
+    pub more_later: bool,
+    pub any_later: bool,
+    pub unplaced: Vec<ExecutionRow>,
+}
+
 /// A build into a relation still pending (#271): when it was granted, in
 /// its organization's write order, and the logic it writes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

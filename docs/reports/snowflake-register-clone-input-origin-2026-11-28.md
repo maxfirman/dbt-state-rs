@@ -219,7 +219,10 @@ source build, a seed source with a pending load, records placed against a
 build confirmed during the downstream's run, a late same-logic
 confirmation within Lag tolerance, a recorded data-test run that cannot
 be placed, a run over a frozen copy, a DuckDB record at a build's
-ordinal, and on Databricks a
+ordinal (also with a pending replacement), a later write before the
+run behind an exact epoch, recorded builds during the run, the receipt
+bound on a run's start, a live run over a copy frozen before a pending
+write, and on Databricks a
 pending competing copy, a source replaced at a
 lower epoch, a same-epoch rebuild of the source's input before
 registration, an ordinary build overlapping a copy, and an overlapped

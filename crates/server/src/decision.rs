@@ -1043,6 +1043,16 @@ impl<'a> From<&SubmitContext<'a>> for FreshnessInputs<'a> {
     }
 }
 
+/// The builds of `builds` granted after `read`, a point in the write
+/// order; none when it is unknown (#271).
+fn pending_granted_after(
+    builds: &[crate::store::PendingBuild],
+    read: Option<i64>,
+) -> Vec<&crate::store::PendingBuild> {
+    read.map(|read| builds.iter().filter(|build| build.grant > read).collect())
+        .unwrap_or_default()
+}
+
 pub(crate) fn upstream_freshness<'a>(
     node: impl Into<FreshnessInputs<'a>>,
     prev: &ExecutionRow,
@@ -1131,14 +1141,17 @@ pub(crate) fn upstream_freshness<'a>(
         // The builds into the input granted after the build read it, still
         // pending (#271): any may have replaced the rows read, whatever epoch
         // the input reports, and one of other logic changes its producer.
-        let pending_since_read: Vec<_> = first_recorded
-            .and_then(|recorded| recorded.read_seq)
-            .map(|read| {
-                current
-                    .pending_builds
-                    .iter()
-                    .filter(|build| build.grant > read)
-                    .collect()
+        // So may a build pending at the recorded read and granted after the
+        // current read's point, a copy frozen before it: the recorded read
+        // may have seen its rows, the current one cannot.
+        let pending_since_read: Vec<&crate::store::PendingBuild> = first_recorded
+            .map(|recorded| {
+                let mut builds = pending_granted_after(&current.pending_builds, recorded.read_seq);
+                builds.extend(pending_granted_after(
+                    &recorded.pending_builds,
+                    current.read_seq,
+                ));
+                builds
             })
             .unwrap_or_default();
         let producer_changed = first_recorded.is_some_and(|recorded| {

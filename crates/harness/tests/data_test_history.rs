@@ -689,3 +689,59 @@ async fn a_run_over_a_frozen_copy_is_read_where_the_copy_froze() {
         "ready_to_execute"
     );
 }
+
+/// A passing run of prod's test is recorded, before or after prod's
+/// upstream is recorded at the epoch the run read. A result-only run has
+/// no start, so nothing shows the upstream's build preceded its read:
+/// either way the zero-lag test reruns (#271).
+#[tokio::test]
+async fn a_recorded_run_does_not_name_a_recorded_build_it_cannot_be_placed_after() {
+    for test_first in [true, false] {
+        let server = start_server().await;
+        let sc = Scenario::connect(&server).await;
+        let test = singular_test("test.p.ta", PROD_SCHEMA, "u", 1_000);
+        let producer = table_model("u", PROD_SCHEMA).record(transient_at(1_000));
+        let run = test.record(test_run(0, 969));
+        let batches = if test_first {
+            [run, producer]
+        } else {
+            [producer, run]
+        };
+        for record in batches {
+            sc.record([record]).await.expect("record");
+        }
+        assert_eq!(
+            sc.verdict(test.clone()).await,
+            "ready_to_execute",
+            "test first: {test_first}"
+        );
+    }
+}
+
+/// Dev's copy of prod's upstream is confirmed; then a build of other SQL
+/// into prod's upstream is granted and stays pending, and a passing run is
+/// cached over prod's live upstream. That run may have read the pending
+/// build's rows, which dev's copy, frozen before its grant, does not hold:
+/// the test over dev's copy reruns at zero lag (#271).
+#[tokio::test]
+async fn a_live_run_is_not_reused_over_a_copy_frozen_before_a_pending_write() {
+    let server = start_server().await;
+    let sc = Scenario::connect(&server).await;
+    prod_build_copied_to_dev(&sc, "u", 1_000, 2_000).await;
+    sc.execute_id(
+        table_model("u", PROD_SCHEMA)
+            .sql("select -1 as id, 'u' as v")
+            .own_epoch(Some(1_000)),
+    )
+    .await;
+    sc.build_with(
+        singular_test("test.p.ta", PROD_SCHEMA, "u", 1_000),
+        test_run(0, 969),
+    )
+    .await;
+    assert_eq!(
+        sc.verdict(singular_test("test.p.ta", DEV_SCHEMA, "u", 2_000))
+            .await,
+        "ready_to_execute"
+    );
+}

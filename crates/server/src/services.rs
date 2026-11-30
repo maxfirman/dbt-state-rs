@@ -613,6 +613,7 @@ impl Execution for ExecutionService {
         request: Request<qc::RecordExecutionsRequest>,
     ) -> Result<Response<qc::RecordExecutionsResponse>, Status> {
         let scope = RequestScope::resolve(&self.0, &request)?;
+        let now_ms = self.0.clock.now_ms(request.metadata());
         let req = request.into_inner();
 
         let stored = crate::execution::record_batch(
@@ -620,6 +621,7 @@ impl Execution for ExecutionService {
             scope.organization(),
             scope.principal(),
             &req.records,
+            now_ms,
         )
         .await
         .map_err(|e| match e {

@@ -388,6 +388,7 @@ pub(crate) async fn record_batch(
     org_id: &str,
     principal: Option<&PrincipalId>,
     records: &[qc::ExecutionRecord],
+    received_ms: i64,
 ) -> Result<u32, RecordError> {
     let mut rows: Vec<ExecutionWrite> = Vec::with_capacity(records.len());
     // Collect selector state upserts to apply in the SAME
@@ -465,12 +466,20 @@ pub(crate) async fn record_batch(
         crate::submit_decision::resolve_producers(store, &mut evidence)
             .await
             .map_err(RecordError::Store)?;
-        // When the recorded execution started, by its warehouse's clock.
-        let started = outcome
-            .last_modified_epoch
-            .zip(outcome.execution_runtime_ms)
-            .map(|(finished, runtime)| finished - runtime);
-        resolve_recorded_reads(store, &mut evidence, started, &built_in_batch)
+        let run = RecordedRun {
+            finished: outcome.last_modified_epoch,
+            // When it started, by its warehouse's clock.
+            started: outcome
+                .last_modified_epoch
+                .zip(outcome.execution_runtime_ms)
+                .map(|(finished, runtime)| finished - runtime),
+            // The latest it can have started, by the server's: it had
+            // finished when the record arrived.
+            started_by_ms: outcome
+                .execution_runtime_ms
+                .map(|runtime| received_ms - runtime),
+        };
+        resolve_recorded_reads(store, &mut evidence, &run, &built_in_batch)
             .await
             .map_err(RecordError::Store)?;
         let mut row = evidence.confirmed(outcome);
@@ -585,39 +594,75 @@ fn batch_builds(
     builds
 }
 
+/// What a record shows about when its execution ran.
+struct RecordedRun {
+    /// Its completion epoch.
+    finished: Option<i64>,
+    /// When it started, on its warehouse's clock: completion less runtime.
+    started: Option<i64>,
+    /// The latest it can have started on the server's clock: the record's
+    /// receipt less its runtime.
+    started_by_ms: Option<i64>,
+}
+
+impl RecordedRun {
+    /// Whether a write that completed at `epoch` (and, for a granted write,
+    /// whose confirmation the server learned of at `confirmed_ms`) is shown
+    /// to precede the run's reads: completed no later than the run started
+    /// on the warehouse's clock, and confirmed no later than it started by
+    /// both clocks. A run without a known start shows nothing.
+    fn follows(&self, epoch: i64, confirmed_ms: Option<Option<i64>>) -> bool {
+        let Some(started) = self.started else {
+            return false;
+        };
+        epoch <= started
+            && match confirmed_ms {
+                None => true,
+                Some(confirmed) => confirmed.is_some_and(|confirmed| {
+                    confirmed <= started && self.started_by_ms.is_some_and(|by| confirmed <= by)
+                }),
+            }
+    }
+}
+
+/// How many later writes of an input a historical read is compared with;
+/// more leave its producer unknown.
+const LATER_WRITES: i64 = 64;
+
 /// Which write each input of a recorded execution read (#271, ADR 0007). A
 /// record has no grant, and may arrive after later writes of its inputs,
 /// so a read names a producer only from writes shown to precede it: the
 /// relation's confirmed writes in State history and the batch's builds at
 /// exactly the read's epoch, as hosted reads a recorded consumer whose
 /// producers confirmed minutes before it started
-/// (`databricks_producer_policy.jsonl` entries 39, 44). A granted history
-/// write precedes the read when the server learned of its confirmation no
-/// later than the record started (`started`: its completion epoch less its
-/// runtime); a recorded write completed at its epoch; on a Warehouse whose
-/// epochs order its writes (DuckDB's ordinals,
-/// `Warehouse::epochs_order_writes`), a write at the read's epoch is the
-/// one read. Other writes at the epoch, and every write no epoch places
-/// (pending, or confirmed without one), may or may not be what was read.
+/// (`databricks_producer_policy.jsonl` entries 39, 44). A write precedes
+/// the read when it completed before the run started, and, granted, the
+/// server learned of its confirmation before then too, by the warehouse's
+/// clock and, from the record's receipt less its runtime, by the server's
+/// ([`RecordedRun::follows`]). On a Warehouse whose epochs order its writes
+/// (DuckDB's ordinals, `Warehouse::epochs_order_writes`), a write at the
+/// read's epoch is the one read, and no other write supplied it.
 ///
+/// Otherwise these may be what was read too: other writes at the epoch,
+/// writes no epoch places (pending, or confirmed without one), and writes at
+/// a later epoch up to the run's completion, which a client reporting a
+/// metadata epoch behind the write could have read (218 ms behind in
+/// `docs/reports/snowflake-register-clone-input-origin-2026-11-28.md`).
 /// With writes shown to precede the read, the producer is the one logic
-/// they and every possible write share: the rows read are the one shown
-/// write's, or unknown with several or with possible ones, a change of
-/// data under the same logic, which Lag tolerance covers. Otherwise the
-/// producer is unknown ([`Producer::Unknown`], a change from every
-/// producer, never an External modification): writes of other logic, a
-/// write of unknown logic, only possible writes (the read may have seen the
-/// relation before them), or none at the epoch but one at a later epoch,
-/// which a client reporting it slightly early could have read. With no write
-/// at the epoch, later or unplaced, the read saw no recorded write's rows:
-/// a source, or an External modification. A read at an unknown epoch read
-/// no recorded build, as a later submit would also conclude
-/// ([`Producer::of`]). The read precedes every write granted after the
-/// record arrived ([`InputTable::read_seq`], set by `resolve_producers`).
+/// every shown and possible write shares: the rows read are the one shown
+/// write's, or unknown with several or with possible ones, a change of data
+/// under the same logic, which Lag tolerance covers. Otherwise the producer
+/// is unknown ([`Producer::Unknown`], a change from every producer, never
+/// an External modification). With no write at the epoch, later or
+/// unplaced, the read saw no recorded write's rows: a source, or an
+/// External modification. A read at an unknown epoch read no recorded
+/// build, as a later submit would also conclude ([`Producer::of`]). The
+/// read precedes every write granted after the record arrived
+/// ([`InputTable::read_seq`], set by `resolve_producers`).
 async fn resolve_recorded_reads(
     store: &Store,
     evidence: &mut ExecutionEvidence,
-    started: Option<i64>,
+    run: &RecordedRun,
     batch: &HashMap<(String, BatchScope), BatchBuilds>,
 ) -> sqlx::Result<()> {
     let scope = BatchScope::of(evidence);
@@ -637,41 +682,70 @@ async fn resolve_recorded_reads(
         let Some(read) = input.last_modified_epoch else {
             continue;
         };
-        let (history, mut later, unplaced_history) = store
-            .writes_read_at(&org_id, &input.name, namespace.as_deref(), &dialect, read)
+        let history = store
+            .writes_read_at(
+                &org_id,
+                &input.name,
+                namespace.as_deref(),
+                &dialect,
+                read,
+                run.finished,
+                LATER_WRITES,
+            )
             .await?;
         // The writes at the epoch shown to precede the read: logic and rows.
         let mut shown: Vec<(String, HeldRows)> = Vec::new();
         // The other writes that may be what was read: logic, when known.
         let mut possible: Vec<Option<String>> = Vec::new();
-        for write in &history {
-            let precedes = epochs_order_writes
-                || write.inserted_pending != Some(true)
-                || started
-                    .zip(write.confirmed_at_ms)
-                    .is_some_and(|(started, confirmed)| confirmed <= started);
-            if precedes {
+        for write in &history.at {
+            let confirmed = (write.inserted_pending == Some(true)).then_some(write.confirmed_at_ms);
+            if epochs_order_writes || run.follows(read, confirmed) {
                 let held = crate::submit_decision::held_by(store, &org_id, write).await?;
                 shown.push((write.producer_identity(), held));
             } else {
                 possible.push(Some(write.producer_identity()));
             }
         }
-        possible.extend(unplaced_history.iter().map(|write| {
+        possible.extend(
+            history
+                .later
+                .iter()
+                .map(|write| Some(write.producer_identity())),
+        );
+        if history.more_later {
+            possible.push(None);
+        }
+        possible.extend(history.unplaced.iter().map(|write| {
             (write.status == "pending" && write.clone_source_table.is_none())
                 .then(|| write.producer_identity())
         }));
+        let mut later = history.any_later;
         for (identity, built, id) in batch
             .get(&(input.name.clone(), scope.clone()))
             .into_iter()
             .flatten()
         {
             match built {
-                Some(built) if *built == read => shown.push((identity.clone(), HeldRows::Of(*id))),
-                Some(built) if *built > read => later = true,
+                Some(built) if *built == read => {
+                    if epochs_order_writes || run.follows(read, None) {
+                        shown.push((identity.clone(), HeldRows::Of(*id)));
+                    } else {
+                        possible.push(Some(identity.clone()));
+                    }
+                }
+                Some(built) if *built > read => {
+                    later = true;
+                    if run.finished.is_none_or(|finished| *built <= finished) {
+                        possible.push(Some(identity.clone()));
+                    }
+                }
                 Some(_) => {}
                 None => possible.push(None),
             }
+        }
+        // A DuckDB ordinal identifies its writer: no other write supplied it.
+        if epochs_order_writes && !shown.is_empty() {
+            possible.clear();
         }
         let unknown = (Producer::Unknown, HeldRows::Unknown);
         (input.producer, input.held) = match shown.first() {

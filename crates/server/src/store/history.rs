@@ -114,8 +114,11 @@ impl Store {
 
     /// The writes of `target_table`'s relation in State history a
     /// historical read at `epoch` may have seen (#271): every confirmed one
-    /// at exactly that epoch, whether one is confirmed at a later epoch,
-    /// and every one no epoch places (pending, or confirmed without one).
+    /// at exactly that epoch, up to `limit` confirmed at a later epoch no
+    /// later than `until` (when known) and whether there are more, whether
+    /// any is confirmed later at all, and every one no epoch places
+    /// (pending, or confirmed without one).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn writes_read_at(
         &self,
         org_id: &str,
@@ -123,7 +126,9 @@ impl Store {
         table_namespace: Option<&str>,
         dialect: &str,
         epoch: i64,
-    ) -> sqlx::Result<(Vec<ExecutionRow>, bool, Vec<ExecutionRow>)> {
+        until: Option<i64>,
+        limit: i64,
+    ) -> sqlx::Result<WritesReadAt> {
         let scope = |query: &mut QueryBuilder<'_, Postgres>| {
             query
                 .push(" FROM executions WHERE org_id = ")
@@ -148,13 +153,31 @@ impl Store {
             .build_query_as::<ExecutionRow>()
             .fetch_all(&self.pool)
             .await?;
+        let mut query = QueryBuilder::new("SELECT ");
+        query.push(ExecutionRow::COLUMNS);
+        scope(&mut query);
+        query
+            .push(" AND status = 'confirmed' AND last_modified_epoch > ")
+            .push_bind(epoch);
+        if let Some(until) = until {
+            query.push(" AND last_modified_epoch <= ").push_bind(until);
+        }
+        query
+            .push(" ORDER BY last_modified_epoch, id LIMIT ")
+            .push_bind(limit + 1);
+        let mut later = query
+            .build_query_as::<ExecutionRow>()
+            .fetch_all(&self.pool)
+            .await?;
+        let more_later = later.len() as i64 > limit;
+        later.truncate(limit as usize);
         let mut query = QueryBuilder::new("SELECT EXISTS (SELECT 1");
         scope(&mut query);
         query
             .push(" AND last_modified_epoch > ")
             .push_bind(epoch)
             .push(")");
-        let later = query
+        let any_later = query
             .build_query_scalar::<bool>()
             .fetch_one(&self.pool)
             .await?;
@@ -166,7 +189,13 @@ impl Store {
             .build_query_as::<ExecutionRow>()
             .fetch_all(&self.pool)
             .await?;
-        Ok((at, later, unplaced))
+        Ok(WritesReadAt {
+            at,
+            later,
+            more_later,
+            any_later,
+            unplaced,
+        })
     }
 
     /// Every confirmed build of a target in its physical scope, newest first

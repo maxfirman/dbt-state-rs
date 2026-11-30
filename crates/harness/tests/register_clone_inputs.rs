@@ -1979,7 +1979,7 @@ async fn a_batch_consumer_read_the_batch_build_of_its_upstream() {
         let stored = sc
             .record([
                 upstream(PROD_SCHEMA, "UP").record(transient_at(PROD_UP_EPOCH)),
-                prod_downstream().record(transient_at(PROD_DN_EPOCH)),
+                prod_downstream().record(transient_at(PROD_DN_EPOCH).runtime(1_000)),
             ])
             .await
             .expect("record");
@@ -2013,7 +2013,7 @@ async fn a_batch_consumer_over_a_new_upstream_build_is_reused() {
             upstream(PROD_SCHEMA, "UP")
                 .upstream(&relation(PROD_SCHEMA, "IN_UP"), INPUT_EPOCH + 1)
                 .record(transient_at(PROD_UP_EPOCH)),
-            prod_downstream().record(transient_at(PROD_DN_EPOCH)),
+            prod_downstream().record(transient_at(PROD_DN_EPOCH).runtime(1_000)),
         ])
         .await
         .expect("record");
@@ -2825,6 +2825,177 @@ async fn a_duckdb_record_at_a_builds_ordinal_read_that_build() {
             sc.verdict(downstream.own_epoch(Some(12))).await,
             "skip_execution",
             "upstream recorded: {upstream_recorded}"
+        );
+    }
+}
+
+/// Dev copies prod's upstream from build A at epoch E; then build B, of
+/// other SQL, confirms at E + 100 ms, before prod's downstream starts. The
+/// downstream is recorded reading the upstream at E: a client can report a
+/// metadata epoch behind the write it read, so it may have read B. Dev's
+/// downstream over its frozen copy of A rebuilds at zero Lag tolerance.
+#[tokio::test]
+async fn a_later_write_before_the_run_may_be_what_an_exact_epoch_read() {
+    let server = start_server().await;
+    let sc = Scenario::connect(&server).await.at(NOW);
+    let early = sc.at(PROD_UP_EPOCH + 1);
+    early
+        .build(upstream(PROD_SCHEMA, "UP"), PROD_UP_EPOCH)
+        .await;
+    let up_copy = early
+        .register_clone(
+            demo::copy(&relation(PROD_SCHEMA, "UP"), &relation(DEV_SCHEMA, "UP"))
+                .execution_type(ExecutionType::Full)
+                .source_epoch(PROD_UP_EPOCH)
+                .label("dbt_node_unique_id", "model.jaffle_shop.up"),
+        )
+        .await
+        .expect("RegisterClone")
+        .ready_to_clone
+        .expect("the copy is granted")
+        .request_id;
+    assert!(
+        early
+            .confirm(&up_copy, transient_at(PROD_UP_EPOCH + 50))
+            .await
+    );
+    let b = early
+        .execute_id(
+            upstream(PROD_SCHEMA, "UP")
+                .sql("select id, 0 as v from CDO_DEMO_DB.prod_state_demo.in_up")
+                .own_epoch(Some(PROD_UP_EPOCH)),
+        )
+        .await;
+    assert!(early.confirm(&b, transient_at(PROD_UP_EPOCH + 100)).await);
+    let stored = sc
+        .record([prod_downstream().record(transient_at(PROD_DN_EPOCH).runtime(1_000))])
+        .await
+        .expect("record");
+    assert_eq!(stored, 1);
+    let copy = register(&sc, ExecutionType::Merge, "SM", "SM", PROD_DN_EPOCH).await;
+    assert!(sc.confirm(&copy, transient_at(COPY_EPOCH)).await);
+    let dev = downstream(
+        ExecutionType::Merge,
+        DEV_SCHEMA,
+        "SM",
+        &relation(DEV_SCHEMA, "UP"),
+        PROD_UP_EPOCH + 50,
+        Some(COPY_EPOCH),
+    );
+    assert_eq!(sc.verdict(dev).await, "ready_to_execute");
+}
+
+/// Prod's downstream ran from 6 s to 10 s after T and read its upstream at
+/// the epoch a recorded build of it reports: 9 s, recorded in the same
+/// batch or in an earlier one. The build completed during the run, so it
+/// is not shown to precede the read: dev's copy of the downstream rebuilds
+/// at zero Lag tolerance. A build recorded at 5 s preceded it.
+#[tokio::test]
+async fn a_recorded_build_names_the_producer_only_when_it_preceded_the_run() {
+    for (built_after, same_batch, reused) in [
+        (9_000, true, false),
+        (9_000, false, false),
+        (5_000, false, true),
+    ] {
+        let server = start_server().await;
+        let sc = Scenario::connect(&server).await.at(NOW);
+        let built = PROD_UP_EPOCH + built_after;
+        let finished = PROD_UP_EPOCH + 10_000;
+        let producer = upstream(PROD_SCHEMA, "UP").record(transient_at(built));
+        let consumer = downstream(
+            ExecutionType::Merge,
+            PROD_SCHEMA,
+            "SM",
+            &relation(PROD_SCHEMA, "UP"),
+            built,
+            None,
+        )
+        .record(transient_at(finished).runtime(4_000));
+        let batches = if same_batch {
+            vec![vec![producer, consumer]]
+        } else {
+            vec![vec![producer], vec![consumer]]
+        };
+        for batch in batches {
+            sc.record(batch).await.expect("record");
+        }
+        assert_eq!(
+            dev_verdict_over(&sc, finished, built, 0).await,
+            if reused {
+                "skip_execution"
+            } else {
+                "ready_to_execute"
+            },
+            "built after {built_after} ms, same batch: {same_batch}"
+        );
+    }
+}
+
+/// A four-second run whose record reaches the server 10.02 s after T must
+/// have started by 6.02 s on the server's clock. Its upstream's build
+/// confirmed at 6.2 s: even with the warehouse's clock 400 ms ahead, so
+/// that its start reads 6.4 s, the build is not shown to precede the read,
+/// and dev's copy of the downstream rebuilds at zero Lag tolerance.
+#[tokio::test]
+async fn the_records_receipt_bounds_when_its_run_started() {
+    let server = start_server().await;
+    let sc = Scenario::connect(&server).await.at(NOW);
+    let t = PROD_UP_EPOCH;
+    let build = sc.at(t).execute_id(upstream(PROD_SCHEMA, "UP")).await;
+    assert!(
+        sc.at(t + 6_200)
+            .confirm(&build, transient_at(t + 6_100))
+            .await
+    );
+    let consumer = downstream(
+        ExecutionType::Merge,
+        PROD_SCHEMA,
+        "SM",
+        &relation(PROD_SCHEMA, "UP"),
+        t + 6_100,
+        None,
+    )
+    .record(transient_at(t + 10_400).runtime(4_000));
+    sc.at(t + 10_020).record([consumer]).await.expect("record");
+    assert_eq!(
+        dev_verdict_over(&sc, t + 10_400, t + 6_100, 0).await,
+        "ready_to_execute"
+    );
+}
+
+/// DuckDB: the upstream confirms at ordinal 11, and a replacement build of
+/// it is granted and stays pending. A downstream recorded reading 11 and
+/// finishing at 12 read the build at 11, which no other write can have
+/// supplied: its unchanged resubmit is reused, as a submitted downstream's
+/// is.
+#[tokio::test]
+async fn a_duckdb_ordinal_identifies_its_writer_despite_a_pending_one() {
+    for recorded in [true, false] {
+        let server = start_server().await;
+        let sc = Scenario::connect(&server).await;
+        let up = "\"db\".\"up\".\"result\"";
+        sc.build_with(duckdb_model("up"), duckdb_ctas_at(11)).await;
+        sc.execute_id(
+            duckdb_model("up")
+                .sql("select id, amount + 2 as amount from db.raw.input")
+                .own_epoch(Some(11)),
+        )
+        .await;
+        let downstream = duckdb_model("dn")
+            .sql("select id, amount from db.up.result")
+            .no_tables()
+            .upstream(up, 11);
+        if recorded {
+            sc.record([downstream.record(duckdb_ctas_at(12))])
+                .await
+                .expect("record");
+        } else {
+            sc.build_with(downstream.clone(), duckdb_ctas_at(12)).await;
+        }
+        assert_eq!(
+            sc.verdict(downstream.own_epoch(Some(12))).await,
+            "skip_execution",
+            "recorded: {recorded}"
         );
     }
 }
