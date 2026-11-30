@@ -6,7 +6,7 @@
 use super::*;
 use crate::query_cache::ModelExecutionType;
 use crate::warehouse::Warehouse;
-use sqlx::{Postgres, QueryBuilder};
+use sqlx::{FromRow, Postgres, QueryBuilder, Row};
 use std::collections::HashMap;
 
 /// Namespace range for diagnostic-only query evidence. `All` is used only
@@ -22,6 +22,13 @@ pub(crate) enum QueryDiagnosticNamespaces<'a> {
 pub(crate) struct QueryDiagnosticReference {
     pub source_name: String,
 }
+
+// The columns a write's logic identity is made of
+// (`ExecutionRow::producer_identity`): one row per logic among them; a
+// write without either hash is an identity of its own.
+const LOGIC_COLUMNS: &str = "node_sql_hash, node_namespace_logic_hash, values_hash, \
+    producer_revision, CASE WHEN node_sql_hash IS NULL AND node_namespace_logic_hash IS NULL \
+    THEN id END";
 
 // The order of a relation's confirmed writes, latest first, over
 // `executions` rows (pending rows are filtered out first): by `order_epoch`
@@ -113,12 +120,10 @@ impl Store {
     }
 
     /// The writes of `target_table`'s relation in State history a
-    /// historical read at `epoch` may have seen (#271): every confirmed one
-    /// at exactly that epoch, up to `limit` confirmed at a later epoch no
-    /// later than `until` (when known) and whether there are more, whether
-    /// any is confirmed later at all, and every one no epoch places
-    /// (pending, or confirmed without one).
-    #[allow(clippy::too_many_arguments)]
+    /// historical read at `epoch` may have seen (#271), from one snapshot:
+    /// every confirmed one at exactly that epoch, one of each logic among
+    /// those confirmed at a later epoch no later than `until` (when known),
+    /// and every one no epoch places (pending, or confirmed without one).
     pub(crate) async fn writes_read_at(
         &self,
         org_id: &str,
@@ -127,75 +132,102 @@ impl Store {
         dialect: &str,
         epoch: i64,
         until: Option<i64>,
-        limit: i64,
     ) -> sqlx::Result<WritesReadAt> {
-        let scope = |query: &mut QueryBuilder<'_, Postgres>| {
-            query
-                .push(" FROM executions WHERE org_id = ")
-                .push_bind(org_id.to_owned())
-                .push(" AND warehouse_family = ")
-                .push_bind(warehouse_family(dialect))
-                .push(" AND NULLIF(table_namespace, '') IS NOT DISTINCT FROM ")
-                .push_bind(
-                    crate::execution::non_blank_namespace(table_namespace).map(str::to_owned),
-                )
-                .push(" AND physical_target_key = ")
-                .push_bind(Warehouse::physical_scope_key(dialect, target_table));
-        };
-        let mut query = QueryBuilder::new("SELECT ");
-        query.push(ExecutionRow::COLUMNS);
-        scope(&mut query);
-        query
-            .push(" AND status = 'confirmed' AND last_modified_epoch = ")
-            .push_bind(epoch)
-            .push(" ORDER BY id");
-        let at = query
-            .build_query_as::<ExecutionRow>()
-            .fetch_all(&self.pool)
-            .await?;
-        let mut query = QueryBuilder::new("SELECT ");
-        query.push(ExecutionRow::COLUMNS);
-        scope(&mut query);
-        query
-            .push(" AND status = 'confirmed' AND last_modified_epoch > ")
-            .push_bind(epoch);
-        if let Some(until) = until {
-            query.push(" AND last_modified_epoch <= ").push_bind(until);
+        let rows = sqlx::query(&format!(
+            r#"
+            WITH relation AS (
+                SELECT * FROM executions
+                WHERE org_id = $1 AND warehouse_family = $2
+                  AND NULLIF(table_namespace, '') IS NOT DISTINCT FROM $3
+                  AND physical_target_key = $4
+            )
+            SELECT 'at' AS kind, {columns} FROM relation
+            WHERE status = 'confirmed' AND last_modified_epoch = $5
+            UNION ALL
+            SELECT 'later' AS kind, {columns} FROM (
+                SELECT DISTINCT ON ({logic}) * FROM relation
+                WHERE status = 'confirmed' AND last_modified_epoch > $5
+                  AND ($6::bigint IS NULL OR last_modified_epoch <= $6)
+                ORDER BY {logic}, id
+            ) later
+            UNION ALL
+            SELECT 'unplaced' AS kind, {columns} FROM relation
+            WHERE last_modified_epoch IS NULL
+            "#,
+            columns = ExecutionRow::COLUMNS,
+            logic = LOGIC_COLUMNS,
+        ))
+        .bind(org_id)
+        .bind(warehouse_family(dialect))
+        .bind(crate::execution::non_blank_namespace(table_namespace))
+        .bind(Warehouse::physical_scope_key(dialect, target_table))
+        .bind(epoch)
+        .bind(until)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut writes = WritesReadAt::default();
+        for row in rows {
+            let kind: String = row.try_get("kind")?;
+            let write = ExecutionRow::from_row(&row)?;
+            match kind.as_str() {
+                "at" => writes.at.push(write),
+                "later" => writes.later.push(write),
+                _ => writes.unplaced.push(write),
+            }
         }
-        query
-            .push(" ORDER BY last_modified_epoch, id LIMIT ")
-            .push_bind(limit + 1);
-        let mut later = query
-            .build_query_as::<ExecutionRow>()
-            .fetch_all(&self.pool)
-            .await?;
-        let more_later = later.len() as i64 > limit;
-        later.truncate(limit as usize);
-        let mut query = QueryBuilder::new("SELECT EXISTS (SELECT 1");
-        scope(&mut query);
-        query
-            .push(" AND last_modified_epoch > ")
-            .push_bind(epoch)
-            .push(")");
-        let any_later = query
-            .build_query_scalar::<bool>()
-            .fetch_one(&self.pool)
-            .await?;
-        let mut query = QueryBuilder::new("SELECT ");
-        query.push(ExecutionRow::COLUMNS);
-        scope(&mut query);
-        query.push(" AND last_modified_epoch IS NULL ORDER BY id");
-        let unplaced = query
-            .build_query_as::<ExecutionRow>()
-            .fetch_all(&self.pool)
-            .await?;
-        Ok(WritesReadAt {
-            at,
-            later,
-            more_later,
-            any_later,
-            unplaced,
-        })
+        Ok(writes)
+    }
+
+    /// The logic of each write of `input`'s relation other than the one
+    /// whose rows it was read as (`held`), that may have supplied a read of
+    /// it at `input`'s epoch (#271), from one snapshot: one granted before
+    /// the read (by `input.read_seq`; any, when unknown) or recorded at an
+    /// epoch no later than `finished`, the reading run's completion (any,
+    /// when unknown), and confirmed with an order epoch after the read's. A
+    /// write granted after the read did not supply it; one completed after
+    /// the run did not either. A pending build is not waited for, as for a
+    /// reused relation: once confirmed it counts.
+    pub(crate) async fn other_suppliers(
+        &self,
+        org_id: &str,
+        dialect: &str,
+        table_namespace: Option<&str>,
+        input: &InputTable,
+        held: i64,
+        finished: Option<i64>,
+    ) -> sqlx::Result<Vec<String>> {
+        let Some(epoch) = input.last_modified_epoch else {
+            return Ok(Vec::new());
+        };
+        let rows = sqlx::query(&format!(
+            r#"
+            SELECT DISTINCT ON ({logic}) {columns} FROM executions
+            WHERE org_id = $1 AND warehouse_family = $2
+              AND NULLIF(table_namespace, '') IS NOT DISTINCT FROM $3
+              AND physical_target_key = $4
+              AND id <> $5 AND clone_source_execution_id IS DISTINCT FROM $5
+              AND status = 'confirmed' AND (order_epoch IS NULL OR order_epoch > $6)
+              AND ((inserted_pending AND ($7::bigint IS NULL OR granted_seq <= $7))
+                   OR (inserted_pending IS NOT TRUE
+                       AND ($8::bigint IS NULL OR last_modified_epoch <= $8)))
+            ORDER BY {logic}, id
+            "#,
+            columns = ExecutionRow::COLUMNS,
+            logic = LOGIC_COLUMNS,
+        ))
+        .bind(org_id)
+        .bind(warehouse_family(dialect))
+        .bind(crate::execution::non_blank_namespace(table_namespace))
+        .bind(Warehouse::physical_scope_key(dialect, &input.name))
+        .bind(held)
+        .bind(epoch)
+        .bind(input.read_seq)
+        .bind(finished)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| Ok(ExecutionRow::from_row(row)?.producer_identity()))
+            .collect()
     }
 
     /// Every confirmed build of a target in its physical scope, newest first

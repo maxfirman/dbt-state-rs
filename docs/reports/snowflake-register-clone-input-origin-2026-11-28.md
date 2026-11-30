@@ -222,7 +222,11 @@ be placed, a run over a frozen copy, a DuckDB record at a build's
 ordinal (also with a pending replacement), a later write before the
 run behind an exact epoch, recorded builds during the run, the receipt
 bound on a run's start, a live run over a copy frozen before a pending
-write, and on Databricks a
+write, a late producer record after a published read, a write known to
+follow the read's writer at an earlier epoch, a write granted before the
+read confirming beyond the run, 65 same-logic writes, DuckDB exact
+ordinals on both paths with duplicates and later grants, and on
+Databricks a
 pending competing copy, a source replaced at a
 lower epoch, a same-epoch rebuild of the source's input before
 registration, an ordinary build overlapping a copy, and an overlapped

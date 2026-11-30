@@ -984,6 +984,7 @@ mod tests {
             held: crate::store::HeldRows::Unrecorded,
             read_seq: None,
             pending_builds: Vec::new(),
+            other_suppliers: Vec::new(),
         };
         let source = |epoch| input(UPSTREAM, Some(epoch), Producer::NoBuild);
         let prev = |recorded: Vec<InputTable>| ExecutionRow {

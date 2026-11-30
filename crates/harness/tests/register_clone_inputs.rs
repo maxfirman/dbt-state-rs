@@ -2999,3 +2999,322 @@ async fn a_duckdb_ordinal_identifies_its_writer_despite_a_pending_one() {
         );
     }
 }
+
+/// Dev freezes a copy of prod's upstream build A. Prod's downstream reads
+/// the upstream at A's epoch and is published, submitted or recorded.
+/// Then a record of build B, of other SQL, arrives: B completed after A and
+/// before the downstream finished, so it may be what the downstream read.
+/// Dev's downstream over its frozen copy of A rebuilds at zero Lag
+/// tolerance, as it does when B's record arrives first.
+#[tokio::test]
+async fn a_late_producer_record_reopens_a_published_read() {
+    for (submitted, b_first) in [(true, false), (false, false), (false, true)] {
+        let server = start_server().await;
+        let sc = Scenario::connect(&server).await.at(NOW);
+        let early = sc.at(PROD_UP_EPOCH + 1);
+        early
+            .build(upstream(PROD_SCHEMA, "UP"), PROD_UP_EPOCH)
+            .await;
+        let up_copy = early
+            .register_clone(
+                demo::copy(&relation(PROD_SCHEMA, "UP"), &relation(DEV_SCHEMA, "UP"))
+                    .execution_type(ExecutionType::Full)
+                    .source_epoch(PROD_UP_EPOCH)
+                    .label("dbt_node_unique_id", "model.jaffle_shop.up"),
+            )
+            .await
+            .expect("RegisterClone")
+            .ready_to_clone
+            .expect("the copy is granted")
+            .request_id;
+        assert!(
+            early
+                .confirm(&up_copy, transient_at(PROD_UP_EPOCH + 50))
+                .await
+        );
+        let b = || async {
+            sc.record([upstream(PROD_SCHEMA, "UP")
+                .sql("select id, 0 as v from CDO_DEMO_DB.prod_state_demo.in_up")
+                .record(transient_at(PROD_UP_EPOCH + 100))])
+                .await
+                .expect("record B");
+        };
+        if b_first {
+            b().await;
+        }
+        if submitted {
+            sc.at(PROD_DN_EPOCH - 1_000)
+                .build_with(prod_downstream(), transient_at(PROD_DN_EPOCH))
+                .await;
+        } else {
+            sc.record([prod_downstream().record(transient_at(PROD_DN_EPOCH).runtime(1_000))])
+                .await
+                .expect("record");
+        }
+        if !b_first {
+            b().await;
+        }
+        let copy = register(&sc, ExecutionType::Merge, "SM", "SM", PROD_DN_EPOCH).await;
+        assert!(sc.confirm(&copy, transient_at(COPY_EPOCH)).await);
+        let dev = downstream(
+            ExecutionType::Merge,
+            DEV_SCHEMA,
+            "SM",
+            &relation(DEV_SCHEMA, "UP"),
+            PROD_UP_EPOCH + 50,
+            Some(COPY_EPOCH),
+        );
+        assert_eq!(
+            sc.verdict(dev).await,
+            "ready_to_execute",
+            "submitted: {submitted}, B first: {b_first}"
+        );
+    }
+}
+
+/// Dev freezes a copy of prod's upstream build A. B, of other SQL, is
+/// granted after the copy and confirms before prod's downstream runs, but
+/// reports an epoch 100 ms below A's: the server knows it wrote after A, so
+/// a downstream recorded reading A's epoch may have read B. Dev's
+/// downstream over its frozen copy of A rebuilds at zero Lag tolerance, as
+/// with the downstream submitted.
+#[tokio::test]
+async fn a_write_known_to_follow_the_read_writer_may_have_supplied_the_read() {
+    for submitted in [false, true] {
+        let server = start_server().await;
+        let sc = Scenario::connect(&server).await.at(NOW);
+        let early = sc.at(PROD_UP_EPOCH + 1);
+        early
+            .build(upstream(PROD_SCHEMA, "UP"), PROD_UP_EPOCH)
+            .await;
+        let up_copy = early
+            .register_clone(
+                demo::copy(&relation(PROD_SCHEMA, "UP"), &relation(DEV_SCHEMA, "UP"))
+                    .execution_type(ExecutionType::Full)
+                    .source_epoch(PROD_UP_EPOCH)
+                    .label("dbt_node_unique_id", "model.jaffle_shop.up"),
+            )
+            .await
+            .expect("RegisterClone")
+            .ready_to_clone
+            .expect("the copy is granted")
+            .request_id;
+        assert!(
+            early
+                .confirm(&up_copy, transient_at(PROD_UP_EPOCH + 50))
+                .await
+        );
+        let b = early
+            .execute_id(
+                upstream(PROD_SCHEMA, "UP")
+                    .sql("select id, 0 as v from CDO_DEMO_DB.prod_state_demo.in_up")
+                    .own_epoch(Some(PROD_UP_EPOCH)),
+            )
+            .await;
+        assert!(early.confirm(&b, transient_at(PROD_UP_EPOCH - 100)).await);
+        let read_a = downstream(
+            ExecutionType::Merge,
+            PROD_SCHEMA,
+            "SM",
+            &relation(PROD_SCHEMA, "UP"),
+            PROD_UP_EPOCH,
+            None,
+        );
+        if submitted {
+            sc.at(PROD_DN_EPOCH - 1_000)
+                .build_with(read_a, transient_at(PROD_DN_EPOCH))
+                .await;
+        } else {
+            sc.record([read_a.record(transient_at(PROD_DN_EPOCH).runtime(1_000))])
+                .await
+                .expect("record");
+        }
+        let copy = register(&sc, ExecutionType::Merge, "SM", "SM", PROD_DN_EPOCH).await;
+        assert!(sc.confirm(&copy, transient_at(COPY_EPOCH)).await);
+        let dev = downstream(
+            ExecutionType::Merge,
+            DEV_SCHEMA,
+            "SM",
+            &relation(DEV_SCHEMA, "UP"),
+            PROD_UP_EPOCH + 50,
+            Some(COPY_EPOCH),
+        );
+        assert_eq!(
+            sc.verdict(dev).await,
+            "ready_to_execute",
+            "submitted: {submitted}"
+        );
+    }
+}
+
+/// Dev freezes a copy of prod's upstream build A. A build of other SQL is
+/// granted before prod's downstream runs and confirms after it finished,
+/// reporting an epoch beyond the downstream's completion; then the
+/// downstream is recorded reading A's epoch. The build was granted before
+/// the read and may have written before it: dev's downstream over its
+/// frozen copy of A rebuilds at zero Lag tolerance.
+#[tokio::test]
+async fn a_write_granted_before_the_read_counts_whatever_epoch_it_reports() {
+    let server = start_server().await;
+    let sc = Scenario::connect(&server).await.at(NOW);
+    let early = sc.at(PROD_UP_EPOCH + 1);
+    early
+        .build(upstream(PROD_SCHEMA, "UP"), PROD_UP_EPOCH)
+        .await;
+    let up_copy = early
+        .register_clone(
+            demo::copy(&relation(PROD_SCHEMA, "UP"), &relation(DEV_SCHEMA, "UP"))
+                .execution_type(ExecutionType::Full)
+                .source_epoch(PROD_UP_EPOCH)
+                .label("dbt_node_unique_id", "model.jaffle_shop.up"),
+        )
+        .await
+        .expect("RegisterClone")
+        .ready_to_clone
+        .expect("the copy is granted")
+        .request_id;
+    assert!(
+        early
+            .confirm(&up_copy, transient_at(PROD_UP_EPOCH + 50))
+            .await
+    );
+    let other = sc
+        .at(PROD_DN_EPOCH - 2_000)
+        .execute_id(
+            upstream(PROD_SCHEMA, "UP")
+                .sql("select id, 0 as v from CDO_DEMO_DB.prod_state_demo.in_up")
+                .own_epoch(Some(PROD_UP_EPOCH)),
+        )
+        .await;
+    assert!(
+        sc.at(PROD_DN_EPOCH + 500)
+            .confirm(&other, transient_at(PROD_DN_EPOCH + 1))
+            .await
+    );
+    sc.record([prod_downstream().record(transient_at(PROD_DN_EPOCH).runtime(1_000))])
+        .await
+        .expect("record");
+    let copy = register(&sc, ExecutionType::Merge, "SM", "SM", PROD_DN_EPOCH).await;
+    assert!(sc.confirm(&copy, transient_at(COPY_EPOCH)).await);
+    let dev = downstream(
+        ExecutionType::Merge,
+        DEV_SCHEMA,
+        "SM",
+        &relation(DEV_SCHEMA, "UP"),
+        PROD_UP_EPOCH + 50,
+        Some(COPY_EPOCH),
+    );
+    assert_eq!(sc.verdict(dev).await, "ready_to_execute");
+}
+
+/// Prod's upstream is written 65 more times with the same SQL after the
+/// build prod's downstream read, before the downstream finished; the
+/// downstream is recorded, separately or in one batch with the writes.
+/// The producer is that one logic: within Lag tolerance it is reused.
+#[tokio::test]
+async fn many_same_logic_writes_keep_the_known_producer() {
+    for one_batch in [false, true] {
+        let server = start_server().await;
+        let sc = Scenario::connect(&server).await.at(NOW);
+        sc.at(PROD_UP_EPOCH + 1)
+            .build(upstream(PROD_SCHEMA, "UP"), PROD_UP_EPOCH)
+            .await;
+        let writes: Vec<_> = (1..=65)
+            .map(|n| upstream(PROD_SCHEMA, "UP").record(transient_at(PROD_UP_EPOCH + n)))
+            .collect();
+        let consumer = prod_downstream().record(transient_at(PROD_DN_EPOCH).runtime(1_000));
+        if one_batch {
+            let mut batch = writes;
+            batch.push(consumer);
+            sc.record(batch).await.expect("record");
+        } else {
+            sc.record(writes).await.expect("record writes");
+            sc.record([consumer]).await.expect("record");
+        }
+        assert_eq!(
+            sc.verdict(
+                downstream(
+                    ExecutionType::Merge,
+                    PROD_SCHEMA,
+                    "SM",
+                    &relation(PROD_SCHEMA, "UP"),
+                    PROD_UP_EPOCH + 65,
+                    Some(PROD_DN_EPOCH),
+                )
+                .tolerance_seconds(3_600)
+            )
+            .await,
+            "skip_execution",
+            "one batch: {one_batch}"
+        );
+    }
+}
+
+/// DuckDB: A writes the upstream at ordinal 11, other SQL at 12; then a
+/// downstream reports reading 11. It read A: on its resubmit over 12,
+/// within Lag tolerance, it rebuilds, whether it was recorded or
+/// submitted, as the producer changed.
+#[tokio::test]
+async fn a_duckdb_read_is_attributed_to_its_exact_ordinal_on_both_paths() {
+    for recorded in [true, false] {
+        let server = start_server().await;
+        let sc = Scenario::connect(&server).await;
+        let up = "\"db\".\"up\".\"result\"";
+        sc.build_with(duckdb_model("up"), duckdb_ctas_at(11)).await;
+        sc.build_with(
+            duckdb_model("up")
+                .sql("select id, amount + 2 as amount from db.raw.input")
+                .own_epoch(Some(11)),
+            duckdb_ctas_at(12),
+        )
+        .await;
+        let downstream = duckdb_model("dn")
+            .sql("select id, amount from db.up.result")
+            .no_tables()
+            .upstream(up, 11)
+            .tolerance_seconds(3_600);
+        if recorded {
+            sc.record([downstream.record(duckdb_ctas_at(13))])
+                .await
+                .expect("record");
+        } else {
+            sc.build_with(downstream.clone(), duckdb_ctas_at(13)).await;
+        }
+        let resubmit = downstream.upstream(up, 12).own_epoch(Some(13));
+        assert_eq!(
+            sc.verdict(resubmit).await,
+            "ready_to_execute",
+            "recorded: {recorded}"
+        );
+    }
+}
+
+/// DuckDB: the upstream's build at ordinal 11 is recorded twice, and a
+/// replacement is granted after a downstream read 11. The unchanged
+/// resubmit still reads 11, which identifies one write: it is reused.
+#[tokio::test]
+async fn a_duckdb_ordinal_read_unchanged_is_reused_over_duplicates_and_later_grants() {
+    let server = start_server().await;
+    let sc = Scenario::connect(&server).await;
+    let up = "\"db\".\"up\".\"result\"";
+    for _ in 0..2 {
+        sc.record([duckdb_model("up").record(duckdb_ctas_at(11))])
+            .await
+            .expect("record");
+    }
+    let downstream = duckdb_model("dn")
+        .sql("select id, amount from db.up.result")
+        .no_tables()
+        .upstream(up, 11);
+    sc.build_with(downstream.clone(), duckdb_ctas_at(12)).await;
+    sc.execute_id(
+        duckdb_model("up")
+            .sql("select id, amount + 2 as amount from db.raw.input")
+            .own_epoch(Some(11)),
+    )
+    .await;
+    assert_eq!(
+        sc.verdict(downstream.own_epoch(Some(12))).await,
+        "skip_execution"
+    );
+}

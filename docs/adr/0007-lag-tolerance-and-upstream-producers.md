@@ -238,7 +238,9 @@ Target relation history, current upstream producers and current copy sources.
 > confirmation before then by the warehouse's clock and by its own (the
 > record's receipt less its runtime), whether it was granted or recorded,
 > in history or in the batch; on DuckDB, whose ordinals order its writes,
-> a write at the read's ordinal is the one read and no other supplied it.
+> a write at the read's ordinal is the one read and no other supplied it,
+> on the submit path too, and the ordinal alone shows whether the rows
+> changed since (no rows or pending writes are tracked there).
 > Other writes at the epoch, writes no epoch places, and writes at a later
 > epoch up to the record's completion (a metadata epoch can trail the
 > write it shows) may or may not be what was read. With shown writes, the
@@ -248,7 +250,13 @@ Target relation history, current upstream producers and current copy sources.
 > with none at the epoch but one later, the producer is unknown
 > (`Producer::Unknown`, a change from every producer, never an External
 > modification); with no write there, later or unplaced, the read saw no
-> recorded write's rows. A Stand-in is read where its copy froze its rows
+> recorded write's rows. The attribution is rechecked when it is relied on
+> (`Store::other_suppliers`): a write known by then, confirmed, ordered
+> after the read's epoch, and granted before the read (or recorded at an
+> epoch up to the reading run's completion), may have supplied it,
+> whatever epoch it reports and whenever its record arrived; another logic
+> among them is a producer change, the same logic a data change. Each
+> lookup reads one snapshot. A Stand-in is read where its copy froze its rows
 > (the copy's grant): a build pending at a recorded read and granted after
 > that point may have supplied rows the copy does not hold, as a build
 > granted after a recorded read may have replaced them. An input

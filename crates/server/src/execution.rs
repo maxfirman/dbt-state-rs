@@ -625,10 +625,6 @@ impl RecordedRun {
     }
 }
 
-/// How many later writes of an input a historical read is compared with;
-/// more leave its producer unknown.
-const LATER_WRITES: i64 = 64;
-
 /// Which write each input of a recorded execution read (#271, ADR 0007). A
 /// record has no grant, and may arrive after later writes of its inputs,
 /// so a read names a producer only from writes shown to precede it: the
@@ -690,7 +686,6 @@ async fn resolve_recorded_reads(
                 &dialect,
                 read,
                 run.finished,
-                LATER_WRITES,
             )
             .await?;
         // The writes at the epoch shown to precede the read: logic and rows.
@@ -712,14 +707,11 @@ async fn resolve_recorded_reads(
                 .iter()
                 .map(|write| Some(write.producer_identity())),
         );
-        if history.more_later {
-            possible.push(None);
-        }
         possible.extend(history.unplaced.iter().map(|write| {
             (write.status == "pending" && write.clone_source_table.is_none())
                 .then(|| write.producer_identity())
         }));
-        let mut later = history.any_later;
+        let mut later = !history.later.is_empty();
         for (identity, built, id) in batch
             .get(&(input.name.clone(), scope.clone()))
             .into_iter()
@@ -743,9 +735,12 @@ async fn resolve_recorded_reads(
                 None => possible.push(None),
             }
         }
-        // A DuckDB ordinal identifies its writer: no other write supplied it.
-        if epochs_order_writes && !shown.is_empty() {
+        // A DuckDB ordinal identifies its writer: no other write supplied it,
+        // and the ordinal itself shows whether the rows changed since.
+        if epochs_order_writes {
             possible.clear();
+            later = false;
+            input.read_seq = None;
         }
         let unknown = (Producer::Unknown, HeldRows::Unknown);
         (input.producer, input.held) = match shown.first() {
@@ -761,6 +756,9 @@ async fn resolve_recorded_reads(
                 }
             }
         };
+        if epochs_order_writes && matches!(input.producer, Producer::Build(_)) {
+            input.held = HeldRows::Unrecorded;
+        }
     }
     Ok(())
 }

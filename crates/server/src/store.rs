@@ -13,7 +13,7 @@ pub use history::{CopySource, CopySourceBuild};
 /// One upstream input table's freshness, as sent in SubmitEnrichedSQLRequest.tables,
 /// and the build that produced it when the decision recorded one. Two are
 /// equal when they read the same thing: where in the write order each was
-/// read (`read_seq`, `pending_builds`) is not compared.
+/// read (`read_seq`, `pending_builds`, `other_suppliers`) is not compared.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct InputTable {
     pub name: String,
@@ -45,6 +45,13 @@ pub struct InputTable {
     /// whatever epoch the input reports, and with its logic.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_builds: Vec<PendingBuild>,
+    /// Set on a submit's input against the reuse candidate's recorded read
+    /// of it (#271): the logic of each other write of the relation, known
+    /// by decision time, that may have supplied that read
+    /// (`Store::other_suppliers`). Stored with the decision so Explain
+    /// renders the same verdict.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_suppliers: Vec<String>,
 }
 
 impl PartialEq for InputTable {
@@ -77,6 +84,7 @@ impl InputTable {
             held: HeldRows::Unrecorded,
             read_seq: None,
             pending_builds: Vec::new(),
+            other_suppliers: Vec::new(),
         }
     }
 }
@@ -156,8 +164,6 @@ impl<'de> Deserialize<'de> for HeldRows {
 pub(crate) struct WritesReadAt {
     pub at: Vec<ExecutionRow>,
     pub later: Vec<ExecutionRow>,
-    pub more_later: bool,
-    pub any_later: bool,
     pub unplaced: Vec<ExecutionRow>,
 }
 

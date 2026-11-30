@@ -1154,13 +1154,19 @@ pub(crate) fn upstream_freshness<'a>(
                 builds
             })
             .unwrap_or_default();
+        // And so may another write known now to have possibly supplied the
+        // recorded read (`InputTable::other_suppliers`).
         let producer_changed = first_recorded.is_some_and(|recorded| {
             recorded.producer.changed_to(&current.producer)
-                || pending_since_read.iter().any(|build| {
-                    recorded
-                        .producer
-                        .changed_to(&Producer::Build(build.producer.clone()))
-                })
+                || pending_since_read
+                    .iter()
+                    .map(|build| &build.producer)
+                    .chain(&current.other_suppliers)
+                    .any(|logic| {
+                        recorded
+                            .producer
+                            .changed_to(&Producer::Build(logic.clone()))
+                    })
         });
         let (is_drift, unprovable) = match (
             current.last_modified_epoch,
@@ -1187,7 +1193,10 @@ pub(crate) fn upstream_freshness<'a>(
             // A build into the input was granted after the build read it
             // and is still pending (#271): it may have replaced the rows
             // read, whatever epoch the input reports.
-            (Some(_), Some(_), false) if !producer_changed && !pending_since_read.is_empty() => {
+            (Some(_), Some(_), false)
+                if !producer_changed
+                    && !(pending_since_read.is_empty() && current.other_suppliers.is_empty()) =>
+            {
                 (true, false)
             }
             (Some(cur), Some(rec), false) => (cur > rec, false),

@@ -1047,6 +1047,7 @@ mod tests {
                     held: crate::store::HeldRows::Unrecorded,
                     read_seq: None,
                     pending_builds: Vec::new(),
+                    other_suppliers: Vec::new(),
                 },
                 // An incremental's own observed target is deliberately not a
                 // resolved producer or a genuine upstream of its copied result.
@@ -1058,6 +1059,7 @@ mod tests {
                     held: crate::store::HeldRows::Unrecorded,
                     read_seq: None,
                     pending_builds: Vec::new(),
+                    other_suppliers: Vec::new(),
                 },
             ],
             ..seed_load()

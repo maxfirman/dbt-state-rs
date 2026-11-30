@@ -215,8 +215,11 @@ Do not weaken these without new evidence.
   completed before the record started, and, granted, its confirmation
   reached the server before then by both the warehouse's clock and the
   server's (receipt less runtime); later writes up to the record's
-  completion may also be what was read. A result-only data test record
-  cannot be placed and names no producer. DuckDB ordinals identify their
+  completion may also be what was read, and when a reuse relies on the
+  read, any write known by then that was granted before it (or recorded up
+  to the run's completion) and ordered after its epoch is rechecked
+  (`Store::other_suppliers`). A result-only data test record cannot be
+  placed and names no producer. DuckDB ordinals identify their
   writer. Open: the server-clock bound tightens with prompt delivery; a
   warehouse clock ahead of the server's by more than the record's delivery
   delay can still credit a build confirmed during the run. One overlap rule (`Store::rows_unknown`) covers

@@ -177,6 +177,8 @@ pub(super) fn reads_as_recorded(
         recorded_read(stand_in).is_some_and(|recorded| {
             recorded.last_modified_epoch == stand_in.last_modified_epoch
                 && recorded.held.admits(stand_in.held)
+                // No other write known now may have supplied that read.
+                && stand_in.other_suppliers.is_empty()
         })
     };
     let upstreams: Vec<&InputRead> = reads

@@ -64,6 +64,7 @@ pub(crate) fn stand_in(
         // the source granted since did not supply them.
         read_seq: copy.granted_seq.or(read.read_seq),
         pending_builds: Vec::new(),
+        other_suppliers: Vec::new(),
     })
 }
 

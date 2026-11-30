@@ -462,6 +462,9 @@ async fn decide_sql(
     let judged_copy =
         revalidate_copy_candidate(store, org_id, req, &evidence, &mut selection).await?;
     judge_changed_rerun(store, req, &evidence, &mut selection).await?;
+    if let Some(candidate) = selection.candidate.as_ref() {
+        note_other_suppliers(store, org_id, candidate, &mut evidence.input_tables).await?;
+    }
     let rerun_evidence = selection.rerun_evidence;
     // Only a refusal at Reuse qualification can have a captured rerun form,
     // so nothing else pays for the Warehouse's checks (#211).
@@ -916,12 +919,41 @@ pub(crate) async fn resolve_producers(
         .await?;
     let target = evidence.target_table.clone();
     let read_seq = store.write_seq(&evidence.org_id).await?;
+    let namespace = execution::non_blank_namespace(evidence.table_namespace.as_deref());
     for input in evidence
         .input_tables
         .iter_mut()
         .filter(|t| t.name != target)
     {
         let build = builds.get(&input.name);
+        if Warehouse::from_dialect(&evidence.dialect).epochs_order_writes() {
+            // Each committed write takes the next ordinal: the write at
+            // exactly the ordinal read is its producer, whatever came after,
+            // and no pending or later write supplied it (#271).
+            input.producer = match (build, input.last_modified_epoch) {
+                (Some(current), Some(read)) if current.last_modified_epoch == Some(read) => {
+                    Producer::Build(current.producer_identity())
+                }
+                (Some(_), Some(read)) => {
+                    let writes = store
+                        .writes_read_at(
+                            &evidence.org_id,
+                            &input.name,
+                            namespace,
+                            &evidence.dialect,
+                            read,
+                            Some(read),
+                        )
+                        .await?;
+                    one_logic(&writes.at)
+                }
+                _ => Producer::NoBuild,
+            };
+            input.held = HeldRows::Unrecorded;
+            input.read_seq = None;
+            input.pending_builds.clear();
+            continue;
+        }
         input.producer = Producer::of(build, input.last_modified_epoch);
         let pending = store
             .pending_writes_to(
@@ -951,6 +983,17 @@ pub(crate) async fn resolve_producers(
     Ok(())
 }
 
+/// The producer `writes`, all at one ordinal, share: none without any, and
+/// unknown when they differ.
+fn one_logic(writes: &[ExecutionRow]) -> Producer {
+    let mut logics = writes.iter().map(ExecutionRow::producer_identity);
+    match logics.next() {
+        None => Producer::NoBuild,
+        Some(first) if logics.all(|other| other == first) => Producer::Build(first),
+        Some(_) => Producer::Unknown,
+    }
+}
+
 /// Which recorded execution's rows `current`, a relation's current state,
 /// holds (#271): unknown when the relation may hold other rows
 /// ([`Store::rows_unknown`]); else its own for a build, and for a copy the
@@ -976,6 +1019,81 @@ pub(crate) async fn held_by(
 /// between the build and the copy ([`Store::held_build`], #271).
 async fn holds_its_build(store: &Store, org_id: &str, row: &ExecutionRow) -> sqlx::Result<bool> {
     Ok(row.clone_source_table.is_none() || store.held_build(org_id, row.clone()).await?.is_some())
+}
+
+/// Note on each of `inputs` the other writes, known now, that may have
+/// supplied `reader`'s recorded read of it ([`Store::other_suppliers`],
+/// #271): a write recorded after the read was recorded, or ordered after
+/// the write the read was recorded as, can still have been what it read.
+/// Not on a Warehouse whose epochs identify their writer.
+async fn note_other_suppliers(
+    store: &Store,
+    org_id: &str,
+    reader: &ExecutionRow,
+    inputs: &mut [crate::store::InputTable],
+) -> sqlx::Result<()> {
+    let warehouse = Warehouse::from_dialect(&reader.dialect);
+    for input in inputs.iter_mut() {
+        input.other_suppliers.clear();
+        if warehouse.epochs_order_writes() {
+            continue;
+        }
+        let key = Warehouse::physical_scope_key(&reader.dialect, &input.name);
+        let recorded = reader
+            .input_tables
+            .iter()
+            .find(|t| Warehouse::physical_scope_key(&reader.dialect, &t.name) == key);
+        let Some(recorded) = recorded else {
+            continue;
+        };
+        let HeldRows::Of(held) = recorded.held else {
+            continue;
+        };
+        input.other_suppliers = store
+            .other_suppliers(
+                org_id,
+                &reader.dialect,
+                execution::non_blank_namespace(reader.table_namespace.as_deref()),
+                recorded,
+                held,
+                reader.last_modified_epoch,
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+/// The submit's inputs with their Stand-ins
+/// ([`crate::stand_in::input_reads`]), each noted with the other writes
+/// that may have supplied `held`'s recorded read of it
+/// ([`note_other_suppliers`], #271).
+async fn noted_reads(
+    store: &Store,
+    org_id: &str,
+    evidence: &ExecutionEvidence,
+    held: Option<&ExecutionRow>,
+) -> sqlx::Result<Vec<crate::stand_in::InputRead>> {
+    let mut reads = crate::stand_in::input_reads(store, evidence).await?;
+    if let Some(held) = held {
+        note_reads(store, org_id, held, &mut reads).await?;
+    }
+    Ok(reads)
+}
+
+/// [`note_other_suppliers`] for each read and its Stand-in against `held`.
+async fn note_reads(
+    store: &Store,
+    org_id: &str,
+    held: &ExecutionRow,
+    reads: &mut [crate::stand_in::InputRead],
+) -> sqlx::Result<()> {
+    for read in reads {
+        note_other_suppliers(store, org_id, held, std::slice::from_mut(&mut read.input)).await?;
+        if let Some(stand_in) = read.stand_in.as_mut() {
+            note_other_suppliers(store, org_id, held, std::slice::from_mut(stand_in)).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Refuse the reuse candidate at Reuse qualification when its Target
@@ -1369,12 +1487,12 @@ async fn revalidate_copy_candidate(
     if !submit_copy {
         return Ok(None);
     }
-    let reads = crate::stand_in::input_reads(store, evidence).await?;
     let held = if copy_overwritten(store, org_id, candidate).await? {
         None
     } else {
         store.held_build(org_id, candidate.clone()).await?
     };
+    let reads = noted_reads(store, org_id, evidence, held.as_ref()).await?;
     let proven = held.filter(|held| {
         copy_search::reads_as_recorded(
             req,
@@ -1481,7 +1599,7 @@ async fn judge_registered_copy(
     } else {
         store.held_build(org_id, copy.clone()).await?
     };
-    let reads = crate::stand_in::input_reads(store, evidence).await?;
+    let reads = noted_reads(store, org_id, evidence, held.as_ref()).await?;
     let proven = held.as_ref().and_then(|held| {
         copy_search::reads_as_recorded(
             req,
@@ -1658,8 +1776,10 @@ async fn result_copy_fallback(
             let Some(held) = store.held_build(org_id, source.clone()).await? else {
                 continue;
             };
+            let mut noted = reads.clone();
+            note_reads(store, org_id, &held, &mut noted).await?;
             let (judged, inputs) =
-                match copy_search::offer(req, evidence, freshness, &reads, source, &held) {
+                match copy_search::offer(req, evidence, freshness, &noted, source, &held) {
                     copy_search::Offer::Choose { judged, inputs } => (judged, inputs),
                     copy_search::Offer::Next => continue,
                 };
