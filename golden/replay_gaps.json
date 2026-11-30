@@ -54,6 +54,18 @@
     "reason": "MISSING HISTORY, not a policy mismatch: this entry is the upstream MODEL (dt_up) that was replaced in place EXTERNALLY (CREATE OR REPLACE) with no recorded dbt build, so the server has no confirmed history for it and executes ('table did not exist'), while hosted saw the earlier external build and skips. Isolated per review #2 testing bullet so the 8 TEST-NODE (execution_type 8) assertions in this fixture replay as true conformance rather than excluding the whole capture. Handoff #2 finding 1."
   },
   {
+    "fixture": "data_test_upstream_freshness.jsonl",
+    "entry": 7,
+    "local_variant": "ready_to_execute",
+    "reason": "CASCADE of entry 6's gap, not a policy mismatch: the local server answers entry 6 with a build of dt_up that the capture never confirms (hosted skipped it). That build is still pending, granted after this test read dt_up, so it may have replaced the rows the test read (#271) and the test reruns. Hosted had no pending build."
+  },
+  {
+    "fixture": "data_test_upstream_freshness.jsonl",
+    "entry": 8,
+    "local_variant": "ready_to_execute",
+    "reason": "CASCADE of entry 6's gap, not a policy mismatch: the local server answers entry 6 with a build of dt_up that the capture never confirms (hosted skipped it). That build is still pending, granted after this test read dt_up, so it may have replaced the rows the test read (#271) and the test reruns. Hosted had no pending build."
+  },
+  {
     "fixture": "clone_chain_upstream_drift.jsonl",
     "entry": 0,
     "local_variant": "ready_to_execute",

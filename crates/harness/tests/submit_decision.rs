@@ -1252,3 +1252,44 @@ async fn a_seed_table_with_a_pending_copy_is_no_copy_source() {
         "ci's B is not copied from dev",
     );
 }
+
+/// Dev is granted a copy of prod's A load; before it confirms, prod's
+/// table is replaced with a B load at A's epoch. Dev's copy may hold B:
+/// dev's A is not reused, and is no source for ci's A (#271).
+#[tokio::test]
+async fn a_seed_copy_whose_source_was_replaced_before_it_confirmed_holds_no_known_load() {
+    let db = TestDatabase::new("submit_decision").await;
+    let state = db.state(false).await;
+    let store = &state.store;
+    load(store, environment_seed("prod").values("a"), BUILT).await;
+    let SubmitOutcome::Copy { ids, .. } =
+        submit_values(store, environment_seed("dev").values("a")).await
+    else {
+        panic!("A is copied into dev");
+    };
+    let SubmitOutcome::Execute { ids: b, .. } = submit_values(
+        store,
+        environment_seed("prod").values("b").own_epoch(Some(BUILT)),
+    )
+    .await
+    else {
+        panic!("prod loads B");
+    };
+    confirm(store, &b, BUILT).await;
+    confirm(store, &ids, BUILT + 1).await;
+    let resubmit = submit_values(
+        store,
+        environment_seed("dev")
+            .values("a")
+            .own_epoch(Some(BUILT + 1)),
+    )
+    .await;
+    assert!(
+        !matches!(resubmit, SubmitOutcome::Skip { .. }),
+        "dev's A: {resubmit:?}"
+    );
+    expect_load(
+        submit_values(store, environment_seed("ci").values("a")).await,
+        "ci's A is not copied from dev",
+    );
+}

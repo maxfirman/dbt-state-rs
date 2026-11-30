@@ -915,6 +915,7 @@ pub(crate) async fn resolve_producers(
         )
         .await?;
     let target = evidence.target_table.clone();
+    let read_seq = store.write_seq(&evidence.org_id).await?;
     for input in evidence
         .input_tables
         .iter_mut()
@@ -922,6 +923,16 @@ pub(crate) async fn resolve_producers(
     {
         let build = builds.get(&input.name);
         input.producer = Producer::of(build, input.last_modified_epoch);
+        let pending = store
+            .pending_writes_to(
+                &evidence.org_id,
+                &input.name,
+                execution::non_blank_namespace(evidence.table_namespace.as_deref()),
+                &evidence.dialect,
+            )
+            .await?;
+        input.read_seq = Some(read_seq);
+        input.pending_build_grant = pending.latest_build_grant;
         // Which rows it holds, by the one overlap rule for a relation
         // (`Store::rows_unknown`, #271).
         input.held = match build {
@@ -929,17 +940,7 @@ pub(crate) async fn resolve_producers(
                 held_by(store, &evidence.org_id, build).await?
             }
             Some(build) if store.rows_unknown(&evidence.org_id, build).await? => HeldRows::Unknown,
-            None if store
-                .pending_copy_to(
-                    &evidence.org_id,
-                    &input.name,
-                    execution::non_blank_namespace(evidence.table_namespace.as_deref()),
-                    &evidence.dialect,
-                )
-                .await? =>
-            {
-                HeldRows::Unknown
-            }
+            None if pending.copy => HeldRows::Unknown,
             _ => HeldRows::NoWrite,
         };
     }
@@ -968,6 +969,13 @@ pub(crate) async fn held_by(
     }
     let held = store.held_build(org_id, current.clone()).await?;
     Ok(HeldRows::Of(held.map_or(current.id, |held| held.id)))
+}
+
+/// Whether `row` holds the rows of a known build: itself, or for a copy
+/// the build it was copied from, with no write to that build's relation
+/// between the build and the copy ([`Store::held_build`], #271).
+async fn holds_its_build(store: &Store, org_id: &str, row: &ExecutionRow) -> sqlx::Result<bool> {
+    Ok(row.clone_source_table.is_none() || store.held_build(org_id, row.clone()).await?.is_some())
 }
 
 /// Refuse the reuse candidate at Reuse qualification when its Target
@@ -1039,7 +1047,15 @@ pub async fn submit_values(
         .await?;
     let latest = current.clone();
     let mut selection = reuse_candidate::for_seed(req, &evidence, current)?;
-    refuse_if_rows_unknown(store, org_id, &mut selection).await?;
+    if !refuse_if_rows_unknown(store, org_id, &mut selection).await? {
+        // A seed copy holds the load it was copied from, unless that load's
+        // table was written between its load and the copy (#271).
+        if let Some(copy) = selection.candidate.as_ref() {
+            if !holds_its_build(store, org_id, copy).await? {
+                selection.refuse_unproven_copy();
+            }
+        }
+    }
     let mut refused_copy = None;
     if let Some(target) = result_copy::seed_copy_target(req, &selection, latest.as_ref()) {
         match seed_copy_fallback(store, org_id, req, &evidence, target).await? {
@@ -1212,7 +1228,9 @@ async fn seed_copy_source(
             // A load whose table may hold other rows is no source (#271).
             let current = store.execution_by_id(org_id, candidate.id).await?;
             if let Some(current) = current {
-                if !store.rows_unknown(org_id, &current).await? {
+                if !store.rows_unknown(org_id, &current).await?
+                    && holds_its_build(store, org_id, &current).await?
+                {
                     return Ok(Some(candidate));
                 }
             }

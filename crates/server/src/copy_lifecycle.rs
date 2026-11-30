@@ -47,7 +47,8 @@ pub(crate) fn upstreams_of(build: &ExecutionRow) -> Vec<InputTable> {
 
 fn complete_inputs(inputs: &[InputTable]) -> bool {
     inputs.iter().all(|t| {
-        t.last_modified_epoch.is_some_and(|e| e > 0) && !matches!(t.producer, Producer::Unrecorded)
+        t.last_modified_epoch.is_some_and(|e| e > 0)
+            && !matches!(t.producer, Producer::Unrecorded | Producer::Unknown)
     })
 }
 
@@ -162,7 +163,7 @@ fn matching_inputs(current: &[&InputTable], recorded: &[InputTable]) -> bool {
         let mut out = std::collections::BTreeMap::new();
         for t in inputs {
             let epoch = t.last_modified_epoch.filter(|e| *e > 0)?;
-            if matches!(t.producer, Producer::Unrecorded) {
+            if matches!(t.producer, Producer::Unrecorded | Producer::Unknown) {
                 return None;
             }
             let entry = (epoch, &t.producer, t.held);
@@ -396,6 +397,8 @@ pub(crate) fn adopt_current_inputs(anchor: &mut ExecutionRow, current: &[InputTa
                 producer: Producer::Unrecorded,
                 read_copy: None,
                 held: crate::store::HeldRows::Unrecorded,
+                read_seq: None,
+                pending_build_grant: None,
             })
             .collect();
     }

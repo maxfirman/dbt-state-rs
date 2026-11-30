@@ -94,7 +94,10 @@ The exact primary whole75 corpus is
 A separately authorized eight-control phase retains its complete whole91 history
 in the [boundary characterization](../crates/harness/tests/fixtures/databricks_submit_copy_controls.jsonl).
 Six crafted requests (SQL/config change, input drift/unknown epoch, volatility,
-external target modification) BUILD without copying; two unchanged controls SKIP.
+external target modification) BUILD without copying; two unchanged controls SKIP,
+locally too: the second follows the six probe builds, left pending, and a
+pending build into a Databricks copy's relation does not block its reuse
+(`Warehouse::copy_outlasts_pending_builds`, #271).
 These calls execute no DDL or Confirm, and complete physical bags/history remain
 unchanged. The local public regressions assert those decisions and the retained
 hosted/local differences; they do not claim exact whole91 hosted replay.

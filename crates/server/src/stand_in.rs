@@ -60,6 +60,8 @@ pub(crate) fn stand_in(
         producer: Producer::Build(source.producer_identity()),
         read_copy: Some(read.name.clone()),
         held: HeldRows::Of(source.id),
+        read_seq: None,
+        pending_build_grant: None,
     })
 }
 

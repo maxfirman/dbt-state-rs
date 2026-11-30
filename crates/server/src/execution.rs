@@ -584,15 +584,18 @@ fn batch_builds(
 /// record has no grant, and may arrive after later writes of its inputs,
 /// so a read names a producer only when the writes identify it: the
 /// relation's confirmed writes in State history and the batch's builds at
-/// exactly the read's epoch. One such write gives the producer and the
-/// rows read. Several give the producer they share (none when they
-/// differ), and unknown rows. With none at that epoch, the read saw no
-/// recorded write's rows (a source, or an External modification), unless a
-/// write at a later epoch could account for it, a client reporting a
-/// write's epoch slightly early: then which it read is unknown. A write no
-/// epoch places (pending, or confirmed without one) leaves the rows unknown
-/// too. A read at an unknown epoch read no recorded build, as a later
-/// submit would also conclude ([`Producer::of`]).
+/// exactly the read's epoch. Hosted reads a recorded consumer as the
+/// producer builds at its input epochs (`databricks_producer_policy.jsonl`
+/// entries 39, 44). One such write gives the producer and the rows read;
+/// several give the producer they share and unknown rows. Otherwise the
+/// producer is unknown ([`Producer::Unknown`], never an External
+/// modification): writes of different producers at that epoch, a write no
+/// epoch places (pending, or confirmed without one), or, with none at that
+/// epoch, a write at a later epoch, which a client reporting it slightly
+/// early could have read. With no write at that epoch or later the read saw
+/// no recorded write's rows: a source, or an External modification. A read
+/// at an unknown epoch read no recorded build, as a later submit would also
+/// conclude ([`Producer::of`]).
 async fn resolve_recorded_reads(
     store: &Store,
     evidence: &mut ExecutionEvidence,
@@ -610,18 +613,19 @@ async fn resolve_recorded_reads(
     {
         input.producer = Producer::NoBuild;
         input.held = HeldRows::NoWrite;
+        // A record's read has no place in the write order.
+        input.read_seq = None;
         let Some(read) = input.last_modified_epoch else {
             continue;
         };
-        let history = store
+        let (history, mut later, mut unplaced) = store
             .writes_read_at(&org_id, &input.name, namespace.as_deref(), &dialect, read)
             .await?;
         let mut at: Vec<(String, HeldRows)> = Vec::new();
-        for write in &history.at {
+        for write in &history {
             let held = crate::submit_decision::held_by(store, &org_id, write).await?;
             at.push((write.producer_identity(), held));
         }
-        let (mut later, mut unplaced) = (history.later, history.unplaced);
         for (identity, built, id) in batch
             .get(&(input.name.clone(), scope.clone()))
             .into_iter()
@@ -634,23 +638,17 @@ async fn resolve_recorded_reads(
                 None => unplaced = true,
             }
         }
-        match at.as_slice() {
-            [] => {
-                if later || unplaced {
-                    input.held = HeldRows::Unknown;
-                }
+        let unknown = || (Producer::Unknown, HeldRows::Unknown);
+        (input.producer, input.held) = match at.as_slice() {
+            _ if unplaced => unknown(),
+            [] if later => unknown(),
+            [] => continue,
+            [(identity, held)] => (Producer::Build(identity.clone()), *held),
+            [(identity, _), rest @ ..] if rest.iter().all(|(other, _)| other == identity) => {
+                (Producer::Build(identity.clone()), HeldRows::Unknown)
             }
-            [(identity, held)] => {
-                input.producer = Producer::Build(identity.clone());
-                input.held = if unplaced { HeldRows::Unknown } else { *held };
-            }
-            [(identity, _), rest @ ..] => {
-                if rest.iter().all(|(other, _)| other == identity) {
-                    input.producer = Producer::Build(identity.clone());
-                }
-                input.held = HeldRows::Unknown;
-            }
-        }
+            _ => unknown(),
+        };
     }
     Ok(())
 }

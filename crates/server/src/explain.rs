@@ -3215,6 +3215,8 @@ mod tests {
             producer,
             read_copy: None,
             held: crate::store::HeldRows::Unrecorded,
+            read_seq: None,
+            pending_build_grant: None,
         };
         for (case, current, prints) in [
             ("modified externally", input(200, Producer::NoBuild), true),
@@ -4800,6 +4802,8 @@ mod tests {
                 producer: producers.1,
                 read_copy: None,
                 held: crate::store::HeldRows::Unrecorded,
+                read_seq: None,
+                pending_build_grant: None,
             }];
             let mut recorded = tbl("\"DB\".\"S\".\"UP\"");
             recorded.producer = producers.0;
@@ -4924,6 +4928,8 @@ mod tests {
                 producer: Producer::Build("b".into()),
                 read_copy: None,
                 held: crate::store::HeldRows::Unrecorded,
+                read_seq: None,
+                pending_build_grant: None,
             };
             n.input_tables.push(other(5_000));
             n.anchor.as_mut().unwrap().input_tables.push(other(900));
@@ -5058,6 +5064,8 @@ mod tests {
             producer: Producer::Build("a".into()),
             read_copy: None,
             held: crate::store::HeldRows::Unrecorded,
+            read_seq: None,
+            pending_build_grant: None,
         };
         n.input_tables = vec![tbl("\"DB\".\"S\".\"T\""), up(current)];
         n.anchor = Some(ExecutionRow {

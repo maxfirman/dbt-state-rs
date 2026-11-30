@@ -120,6 +120,12 @@ impl<'a> History<'a> {
                 if let Some(id) = input.get_mut("held") {
                     execution_step(id);
                 }
+                // Where it was read in the write order: per history, not
+                // per decision (#271).
+                if let Some(input) = input.as_object_mut() {
+                    input.remove("read_seq");
+                    input.remove("pending_build_grant");
+                }
             }
         }
         // Pin the persisted identity, input evidence, publication and

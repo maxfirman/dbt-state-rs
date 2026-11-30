@@ -1384,8 +1384,8 @@ Lifecycle:
   its epoch. A relation reused, read as an upstream or offered as a copy
   source passes one overlap rule: a build with a copy into its relation
   pending, or overlapping it, and a copy with another write after it (on
-  Databricks, not one pending since before the copy) hold unknown rows
-  (#271,
+  Databricks, not a pending build) hold unknown rows; a build into an
+  input granted after the read and still pending is drift (#271,
   [ADR 0007](adr/0007-lag-tolerance-and-upstream-producers.md#physical-completion-ordering-and-unknown-epochs)).
   Reuse of the relation's own build, its upstream producer for a consumer,
   and the build a copy of it holds all follow this order.

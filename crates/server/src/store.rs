@@ -11,8 +11,10 @@ pub(crate) use history::{warehouse_family, QueryDiagnosticNamespaces, QueryDiagn
 pub use history::{CopySource, CopySourceBuild};
 
 /// One upstream input table's freshness, as sent in SubmitEnrichedSQLRequest.tables,
-/// and the build that produced it when the decision recorded one.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+/// and the build that produced it when the decision recorded one. Two are
+/// equal when they read the same thing: where in the write order each was
+/// read (`read_seq`, `pending_build_grant`) is not compared.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct InputTable {
     pub name: String,
     pub last_modified_epoch: Option<i64>,
@@ -31,7 +33,31 @@ pub struct InputTable {
     /// same logic and epoch still changed the input's rows.
     #[serde(default, skip_serializing_if = "HeldRows::is_unrecorded")]
     pub held: HeldRows,
+    /// Where the input was read in its organization's write order (#271):
+    /// the last write granted, recorded or confirmed before the submit.
+    /// Stored with the read, and with the decision so Explain renders the
+    /// same verdict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_seq: Option<i64>,
+    /// The latest grant of a build into the input's relation still pending
+    /// when the submit read it, in the write order (#271): a read before
+    /// that grant ([`InputTable::read_seq`]) may have seen rows it replaced
+    /// since, whatever epoch the input reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_build_grant: Option<i64>,
 }
+
+impl PartialEq for InputTable {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.last_modified_epoch == other.last_modified_epoch
+            && self.producer == other.producer
+            && self.read_copy == other.read_copy
+            && self.held == other.held
+    }
+}
+
+impl Eq for InputTable {}
 
 impl InputTable {
     /// Whether this input, read as `recorded` from a recorded build, now
@@ -49,6 +75,8 @@ impl InputTable {
             producer: Producer::Unrecorded,
             read_copy: None,
             held: HeldRows::Unrecorded,
+            read_seq: None,
+            pending_build_grant: None,
         }
     }
 }
@@ -122,16 +150,13 @@ impl<'de> Deserialize<'de> for HeldRows {
     }
 }
 
-/// The writes of a relation a historical read may have seen
-/// ([`Store::writes_read_at`]).
-#[derive(Debug, Clone, Default)]
-pub(crate) struct WritesReadAt {
-    /// The confirmed writes at exactly the read's epoch.
-    pub at: Vec<ExecutionRow>,
-    /// A confirmed write at a later epoch exists.
-    pub later: bool,
-    /// A write no epoch places exists: pending, or confirmed without one.
-    pub unplaced: bool,
+/// The writes to a relation still pending ([`Store::pending_writes_to`]).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct PendingWrites {
+    /// A copy into it is pending.
+    pub copy: bool,
+    /// The latest grant of a pending build into it, in the write order.
+    pub latest_build_grant: Option<i64>,
 }
 
 /// The recorded build whose result an input relation held when it was read:
@@ -145,11 +170,26 @@ pub enum Producer {
     Unrecorded,
     NoBuild,
     Build(String),
+    /// A historical read whose producer the writes do not identify (#271):
+    /// different from every producer, itself included. Stored as
+    /// `"unknown"`, which no logic identity is.
+    Unknown,
 }
 
 impl Producer {
     fn is_unrecorded(&self) -> bool {
         matches!(self, Self::Unrecorded)
+    }
+
+    /// Whether a relation read with this producer, now produced by
+    /// `current`, changed producer. Unrecorded evidence shows no change; an
+    /// unknown producer always changed.
+    pub(crate) fn changed_to(&self, current: &Producer) -> bool {
+        match (self, current) {
+            (Self::Unrecorded, _) | (_, Self::Unrecorded) => false,
+            (Self::Unknown, _) | (_, Self::Unknown) => true,
+            (recorded, current) => recorded != current,
+        }
     }
 
     /// Which build produced a relation read at `epoch`, given the relation's
@@ -174,10 +214,14 @@ impl Producer {
     }
 }
 
+/// How [`Producer::Unknown`] is stored.
+const UNKNOWN_PRODUCER: &str = "unknown";
+
 impl Serialize for Producer {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
             Self::Build(logic) => s.serialize_some(logic),
+            Self::Unknown => s.serialize_some(UNKNOWN_PRODUCER),
             Self::Unrecorded | Self::NoBuild => s.serialize_none(),
         }
     }
@@ -187,6 +231,7 @@ impl<'de> Deserialize<'de> for Producer {
     /// Only called when the key is present (`#[serde(default)]` covers absent).
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         Ok(match Option::<String>::deserialize(d)? {
+            Some(logic) if logic == UNKNOWN_PRODUCER => Self::Unknown,
             Some(logic) => Self::Build(logic),
             None => Self::NoBuild,
         })

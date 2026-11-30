@@ -2358,3 +2358,141 @@ async fn a_pending_copy_into_an_unmanaged_upstream_is_a_change() {
         "ready_to_execute"
     );
 }
+
+/// Prod's downstream reads its upstream's build; then a build of other SQL
+/// into the upstream is granted and stays pending. It may have replaced the
+/// rows the downstream read: at zero Lag tolerance dev's copy of the
+/// downstream rebuilds, with the upstream in its Explain tree. Once dev's
+/// downstream has rebuilt over the upstream with that build still pending,
+/// it is reused: a build granted before a read is not waited for.
+#[tokio::test]
+async fn a_pending_upstream_build_granted_after_the_read_is_a_change() {
+    let server = start_server().await;
+    let sc = Scenario::connect(&server).await.at(NOW);
+    let prod_up = relation(PROD_SCHEMA, "UP");
+    sc.build(upstream(PROD_SCHEMA, "UP"), PROD_UP_EPOCH).await;
+    sc.build_with(prod_downstream(), transient_at(PROD_DN_EPOCH))
+        .await;
+    sc.execute_id(
+        upstream(PROD_SCHEMA, "UP")
+            .sql("select id, v, 'other' as m from CDO_DEMO_DB.prod_state_demo.in_up")
+            .own_epoch(Some(PROD_UP_EPOCH)),
+    )
+    .await;
+    let copy = register(&sc, ExecutionType::Merge, "SM", "SM", PROD_DN_EPOCH).await;
+    assert!(sc.confirm(&copy, transient_at(COPY_EPOCH)).await);
+    let dev = |own: i64| {
+        downstream(
+            ExecutionType::Merge,
+            DEV_SCHEMA,
+            "SM",
+            &prod_up,
+            PROD_UP_EPOCH,
+            Some(own),
+        )
+    };
+    let x = sc.expect_execute(dev(COPY_EPOCH)).await;
+    let tree = explained(&sc, x.execution_decision_id.as_deref().unwrap()).await;
+    assert!(tree.iter().any(|line| line.trim() == prod_up), "{tree:#?}");
+    assert!(sc.confirm(&x.request_id, transient_at(REBUILD_EPOCH)).await);
+    sc.expect_skip(dev(REBUILD_EPOCH)).await;
+}
+
+/// Prod's upstream is written by A, then by B, at one epoch; prod's
+/// downstream is recorded reading it at that epoch, before or after B's
+/// confirmation. When the upstream is rebuilt as A, the downstream
+/// rebuilds either way, even within Lag tolerance.
+#[tokio::test]
+async fn a_record_between_two_producers_at_one_epoch_names_neither() {
+    for recorded_first in [true, false] {
+        let server = start_server().await;
+        let sc = Scenario::connect(&server).await.at(NOW);
+        let sql = |marker: &str| {
+            format!("select id, v, '{marker}' as m from CDO_DEMO_DB.prod_state_demo.in_up")
+        };
+        sc.build(upstream(PROD_SCHEMA, "UP").sql(&sql("a")), PROD_UP_EPOCH)
+            .await;
+        let b = sc
+            .execute_id(
+                upstream(PROD_SCHEMA, "UP")
+                    .sql(&sql("b"))
+                    .own_epoch(Some(PROD_UP_EPOCH)),
+            )
+            .await;
+        let record = || async {
+            let stored = sc
+                .record([prod_downstream().record(transient_at(PROD_DN_EPOCH))])
+                .await
+                .expect("record");
+            assert_eq!(stored, 1);
+        };
+        if recorded_first {
+            record().await;
+        }
+        assert!(sc.confirm(&b, transient_at(PROD_UP_EPOCH)).await);
+        if !recorded_first {
+            record().await;
+        }
+        let a = sc
+            .execute_id(
+                upstream(PROD_SCHEMA, "UP")
+                    .sql(&sql("a"))
+                    .own_epoch(Some(PROD_UP_EPOCH)),
+            )
+            .await;
+        assert!(sc.confirm(&a, transient_at(PROD_UP_EPOCH)).await);
+        assert_eq!(
+            sc.verdict(
+                prod_downstream()
+                    .own_epoch(Some(PROD_DN_EPOCH))
+                    .tolerance_seconds(1_000_000)
+            )
+            .await,
+            "ready_to_execute",
+            "recorded first: {recorded_first}"
+        );
+    }
+}
+
+/// Prod's downstream is recorded reading an upstream written at one epoch
+/// by two builds of different SQL; then the upstream is modified outside
+/// dbt. The producer the downstream read is unknown, not "no build": it
+/// rebuilds, even within Lag tolerance.
+#[tokio::test]
+async fn an_unknown_recorded_producer_is_not_an_external_modification() {
+    let server = start_server().await;
+    let sc = Scenario::connect(&server).await.at(NOW);
+    let sql = |marker: &str| {
+        format!("select id, v, '{marker}' as m from CDO_DEMO_DB.prod_state_demo.in_up")
+    };
+    sc.build(upstream(PROD_SCHEMA, "UP").sql(&sql("a")), PROD_UP_EPOCH)
+        .await;
+    let b = sc
+        .execute_id(
+            upstream(PROD_SCHEMA, "UP")
+                .sql(&sql("b"))
+                .own_epoch(Some(PROD_UP_EPOCH)),
+        )
+        .await;
+    assert!(sc.confirm(&b, transient_at(PROD_UP_EPOCH)).await);
+    let stored = sc
+        .record([prod_downstream().record(transient_at(PROD_DN_EPOCH))])
+        .await
+        .expect("record");
+    assert_eq!(stored, 1);
+    assert_eq!(
+        sc.verdict(
+            downstream(
+                ExecutionType::Merge,
+                PROD_SCHEMA,
+                "SM",
+                &relation(PROD_SCHEMA, "UP"),
+                PROD_UP_EPOCH + 500,
+                Some(PROD_DN_EPOCH),
+            )
+            .tolerance_seconds(1_000_000)
+        )
+        .await,
+        "ready_to_execute"
+    );
+}

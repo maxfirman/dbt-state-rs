@@ -9,7 +9,7 @@
 
 use crate::query_cache as qc;
 use crate::query_cache::ModelExecutionType;
-use crate::store::{ExecutionRow, InputTable, Producer};
+use crate::store::{ExecutionRow, InputTable};
 
 /// stale_upstream_policy values (shared.proto StaleUpstreamPolicy).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1128,10 +1128,8 @@ pub(crate) fn upstream_freshness<'a>(
         let first_recorded = recorded.next();
         let ambiguous_recorded = recorded.next().is_some();
         let recorded_epoch = first_recorded.and_then(|t| t.last_modified_epoch);
-        let producer_changed = match (first_recorded.map(|t| &t.producer), &current.producer) {
-            (Some(Producer::Unrecorded) | None, _) | (_, Producer::Unrecorded) => false,
-            (Some(recorded), current) => recorded != current,
-        };
+        let producer_changed =
+            first_recorded.is_some_and(|recorded| recorded.producer.changed_to(&current.producer));
         let (is_drift, unprovable) = match (
             current.last_modified_epoch,
             recorded_epoch,
@@ -1151,6 +1149,18 @@ pub(crate) fn upstream_freshness<'a>(
                 if !producer_changed
                     && first_recorded
                         .is_some_and(|recorded| !recorded.held.admits(current.held)) =>
+            {
+                (true, false)
+            }
+            // A build into the input was granted after the build read it
+            // and is still pending (#271): it may have replaced the rows
+            // read, whatever epoch the input reports.
+            (Some(_), Some(_), false)
+                if !producer_changed
+                    && current
+                        .pending_build_grant
+                        .zip(first_recorded.and_then(|recorded| recorded.read_seq))
+                        .is_some_and(|(granted, read)| granted > read) =>
             {
                 (true, false)
             }
@@ -1274,6 +1284,7 @@ pub fn node_body_hash_of(req: &qc::SubmitEnrichedSqlRequest) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::Producer;
 
     fn ctx<'a>(tables: &'a [InputTable]) -> SubmitContext<'a> {
         SubmitContext {

@@ -208,7 +208,11 @@ copy of unknown origin, the stale description within Lag tolerance, a
 pending seed copy over a load or over a seed copy, a seed table with a
 pending copy as a source, records before and after a first build or an
 earlier-reported rebuild, records over two producers at one epoch, a
-pending copy into an unmanaged upstream, and on Databricks a source replaced at a
+pending copy into an unmanaged upstream, a record between two producers'
+writes at one epoch, an unknown recorded producer against an External
+modification, a pending upstream build granted after the read, a seed
+copy whose source was replaced before it confirmed, and on Databricks a
+pending competing copy, a source replaced at a
 lower epoch, a same-epoch rebuild of the source's input before
 registration, an ordinary build overlapping a copy, and an overlapped
 build as a copy source.

@@ -813,13 +813,15 @@ impl Warehouse {
         self == Self::DuckDb
     }
 
-    /// Whether a copy's own relation is read as the copy's despite a write
-    /// to it pending since before the copy was granted (#271). Hosted
-    /// Databricks reuses such a copy: it granted a build into the
-    /// destination that was never confirmed, then a Result copy into it,
-    /// and reused the copy (`databricks_copy_recovery.jsonl` entries 38, 43,
-    /// 50). A write granted after the copy still counts.
-    pub(crate) fn copy_outlasts_earlier_pending_writes(self) -> bool {
+    /// Whether a copy's own relation is read as the copy's despite a build
+    /// into it that is pending, granted before or after the copy (#271).
+    /// Hosted Databricks reuses such a copy: after a build into the
+    /// destination that was never confirmed, then a Result copy into it
+    /// (`databricks_copy_recovery.jsonl` entries 38, 43, 50), and after six
+    /// unconfirmed probe builds into a confirmed copy
+    /// (`databricks_submit_copy_controls.jsonl` entries 77–89). A pending
+    /// copy into it still counts: no capture shows hosted reusing over one.
+    pub(crate) fn copy_outlasts_pending_builds(self) -> bool {
         self == Self::Databricks
     }
 

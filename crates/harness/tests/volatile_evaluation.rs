@@ -412,6 +412,12 @@ async fn persisted_execution(server: &support::TestServer, request_id: &str) -> 
     ] {
         object.remove(per_request);
     }
+    // Where each input was read in the write order (#271).
+    for input in object["input_tables"].as_array_mut().into_iter().flatten() {
+        let input = input.as_object_mut().unwrap();
+        input.remove("read_seq");
+        input.remove("pending_build_grant");
+    }
     row
 }
 

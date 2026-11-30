@@ -112,11 +112,10 @@ impl Store {
             .await
     }
 
-    /// The writes of `target_table`'s relation that a historical read at
-    /// `epoch` may have seen (#271): every confirmed one at exactly that
-    /// epoch, and whether the relation has a confirmed write at a later
-    /// epoch, or a write no epoch places (pending, or confirmed without
-    /// one).
+    /// The writes of `target_table`'s relation in State history a
+    /// historical read at `epoch` may have seen (#271): every confirmed one
+    /// at exactly that epoch, and whether one is confirmed at a later epoch,
+    /// or one no epoch places (pending, or confirmed without one).
     pub(crate) async fn writes_read_at(
         &self,
         org_id: &str,
@@ -124,7 +123,7 @@ impl Store {
         table_namespace: Option<&str>,
         dialect: &str,
         epoch: i64,
-    ) -> sqlx::Result<WritesReadAt> {
+    ) -> sqlx::Result<(Vec<ExecutionRow>, bool, bool)> {
         let scope = |query: &mut QueryBuilder<'_, Postgres>| {
             query
                 .push(" FROM executions WHERE org_id = ")
@@ -152,22 +151,16 @@ impl Store {
         let mut query = QueryBuilder::new("SELECT EXISTS (SELECT 1");
         scope(&mut query);
         query
-            .push(" AND status = 'confirmed' AND last_modified_epoch > ")
+            .push(" AND last_modified_epoch > ")
             .push_bind(epoch)
             .push("), EXISTS (SELECT 1");
         scope(&mut query);
-        query.push(
-            " AND (status = 'pending' OR (status = 'confirmed' AND last_modified_epoch IS NULL)))",
-        );
+        query.push(" AND last_modified_epoch IS NULL)");
         let (later, unplaced) = query
             .build_query_as::<(bool, bool)>()
             .fetch_one(&self.pool)
             .await?;
-        Ok(WritesReadAt {
-            at,
-            later,
-            unplaced,
-        })
+        Ok((at, later, unplaced))
     }
 
     /// Every confirmed build of a target in its physical scope, newest first
@@ -747,9 +740,9 @@ impl Store {
     /// confirmed at an epoch before `row`'s and was not granted after `row`
     /// finished. A client's epochs do not order
     /// overlapping writes: W granted after `row` finished can report an
-    /// earlier epoch. Every pending W counts, except, on a Warehouse whose
-    /// copy outlasts them, one granted before `row`
-    /// (`Warehouse::copy_outlasts_earlier_pending_writes`).
+    /// earlier epoch. Every pending W counts, except, for a copy on a
+    /// Warehouse whose copy outlasts them, a pending build
+    /// (`Warehouse::copy_outlasts_pending_builds`).
     pub(crate) async fn overlapping_write(
         &self,
         org_id: &str,
@@ -770,8 +763,7 @@ impl Store {
                  AND w.physical_target_key = r.physical_target_key
                  AND w.id <> r.id
                 WHERE r.org_id = $1 AND r.id = $2
-                  AND NOT ($3 AND w.status = 'pending' AND r.inserted_pending
-                           AND w.granted_seq < r.granted_seq)
+                  AND NOT ($3 AND w.status = 'pending' AND w.clone_source_table IS NULL)
                   AND NOT (
                     w.status = 'confirmed' AND (
                         -- Confirmed before `row` was granted.
@@ -788,7 +780,7 @@ impl Store {
         .bind(row.id)
         .bind(
             row.clone_source_table.is_some()
-                && Warehouse::from_dialect(&row.dialect).copy_outlasts_earlier_pending_writes(),
+                && Warehouse::from_dialect(&row.dialect).copy_outlasts_pending_builds(),
         )
         .fetch_one(&self.pool)
         .await
@@ -846,29 +838,49 @@ impl Store {
         .await
     }
 
-    /// Whether a copy into `target_table`'s relation is pending (#271).
-    pub(crate) async fn pending_copy_to(
+    /// The organization's latest write order value (#271), 0 before its
+    /// first write.
+    pub(crate) async fn write_seq(&self, org_id: &str) -> sqlx::Result<i64> {
+        Ok(
+            sqlx::query_scalar::<_, i64>("SELECT seq FROM write_order WHERE org_id = $1")
+                .bind(org_id)
+                .fetch_optional(&self.pool)
+                .await?
+                .unwrap_or(0),
+        )
+    }
+
+    /// The writes to `target_table`'s relation still pending (#271):
+    /// whether a copy is, and the latest grant of a build, in the write
+    /// order.
+    pub(crate) async fn pending_writes_to(
         &self,
         org_id: &str,
         target_table: &str,
         table_namespace: Option<&str>,
         dialect: &str,
-    ) -> sqlx::Result<bool> {
-        let mut query =
-            QueryBuilder::new("SELECT EXISTS (SELECT 1 FROM executions WHERE org_id = ");
+    ) -> sqlx::Result<PendingWrites> {
+        let mut query = QueryBuilder::new(
+            "SELECT COALESCE(bool_or(clone_source_table IS NOT NULL), false), \
+             max(granted_seq) FILTER (WHERE clone_source_table IS NULL) \
+             FROM executions WHERE org_id = ",
+        );
         query
             .push_bind(org_id)
-            .push(" AND status = 'pending' AND clone_source_table IS NOT NULL AND warehouse_family = ")
+            .push(" AND status = 'pending' AND warehouse_family = ")
             .push_bind(warehouse_family(dialect))
             .push(" AND NULLIF(table_namespace, '') IS NOT DISTINCT FROM ")
             .push_bind(crate::execution::non_blank_namespace(table_namespace))
             .push(" AND physical_target_key = ")
-            .push_bind(Warehouse::physical_scope_key(dialect, target_table))
-            .push(")");
-        query
-            .build_query_scalar::<bool>()
+            .push_bind(Warehouse::physical_scope_key(dialect, target_table));
+        let (copy, latest_build_grant) = query
+            .build_query_as::<(bool, Option<i64>)>()
             .fetch_one(&self.pool)
-            .await
+            .await?;
+        Ok(PendingWrites {
+            copy,
+            latest_build_grant,
+        })
     }
 
     /// Whether another write W to `source`'s Target relation may have come

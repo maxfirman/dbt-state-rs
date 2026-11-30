@@ -982,6 +982,8 @@ mod tests {
             producer,
             read_copy: None,
             held: crate::store::HeldRows::Unrecorded,
+            read_seq: None,
+            pending_build_grant: None,
         };
         let source = |epoch| input(UPSTREAM, Some(epoch), Producer::NoBuild);
         let prev = |recorded: Vec<InputTable>| ExecutionRow {
