@@ -13,7 +13,7 @@ pub use history::{CopySource, CopySourceBuild};
 /// One upstream input table's freshness, as sent in SubmitEnrichedSQLRequest.tables,
 /// and the build that produced it when the decision recorded one. Two are
 /// equal when they read the same thing: where in the write order each was
-/// read (`read_seq`, `pending_build_grant`) is not compared.
+/// read (`read_seq`, `pending_builds`) is not compared.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct InputTable {
     pub name: String,
@@ -39,12 +39,12 @@ pub struct InputTable {
     /// same verdict.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_seq: Option<i64>,
-    /// The latest grant of a build into the input's relation still pending
-    /// when the submit read it, in the write order (#271): a read before
-    /// that grant ([`InputTable::read_seq`]) may have seen rows it replaced
-    /// since, whatever epoch the input reports.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_build_grant: Option<i64>,
+    /// The builds into the input's relation still pending when the submit
+    /// read it (#271). One granted after a recorded read
+    /// ([`InputTable::read_seq`]) may have replaced the rows read since,
+    /// whatever epoch the input reports, and with its logic.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_builds: Vec<PendingBuild>,
 }
 
 impl PartialEq for InputTable {
@@ -76,7 +76,7 @@ impl InputTable {
             read_copy: None,
             held: HeldRows::Unrecorded,
             read_seq: None,
-            pending_build_grant: None,
+            pending_builds: Vec::new(),
         }
     }
 }
@@ -150,13 +150,21 @@ impl<'de> Deserialize<'de> for HeldRows {
     }
 }
 
+/// A build into a relation still pending (#271): when it was granted, in
+/// its organization's write order, and the logic it writes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingBuild {
+    pub grant: i64,
+    pub producer: String,
+}
+
 /// The writes to a relation still pending ([`Store::pending_writes_to`]).
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct PendingWrites {
     /// A copy into it is pending.
     pub copy: bool,
-    /// The latest grant of a pending build into it, in the write order.
-    pub latest_build_grant: Option<i64>,
+    /// The pending builds into it.
+    pub builds: Vec<PendingBuild>,
 }
 
 /// The recorded build whose result an input relation held when it was read:

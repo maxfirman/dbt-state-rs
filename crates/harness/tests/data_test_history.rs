@@ -597,3 +597,34 @@ async fn databricks_and_duckdb_data_tests_keep_unique_id_history() {
         );
     }
 }
+
+/// A passing run of the test, read through dev's copy of prod's upstream
+/// or over prod's upstream itself; then a build of other SQL into prod's
+/// upstream is granted and stays pending. It was granted after the run read
+/// the upstream, so prod's zero-lag test reruns either way (#271).
+#[tokio::test]
+async fn a_pending_build_granted_after_a_run_read_its_input_reruns_it() {
+    for through_copy in [false, true] {
+        let server = start_server().await;
+        let sc = Scenario::connect(&server).await;
+        prod_build_copied_to_dev(&sc, "u", 1_000, 2_000).await;
+        let first = if through_copy {
+            singular_test("test.p.ta", DEV_SCHEMA, "u", 2_000)
+        } else {
+            singular_test("test.p.ta", PROD_SCHEMA, "u", 1_000)
+        };
+        sc.build_with(first, test_run(0, 969)).await;
+        sc.execute_id(
+            table_model("u", PROD_SCHEMA)
+                .sql("select 2 as id, 'u' as v")
+                .own_epoch(Some(1_000)),
+        )
+        .await;
+        assert_eq!(
+            sc.verdict(singular_test("test.p.ta", PROD_SCHEMA, "u", 1_000))
+                .await,
+            "ready_to_execute",
+            "through the copy: {through_copy}"
+        );
+    }
+}

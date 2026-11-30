@@ -97,7 +97,9 @@ Six crafted requests (SQL/config change, input drift/unknown epoch, volatility,
 external target modification) BUILD without copying; two unchanged controls SKIP,
 locally too: the second follows the six probe builds, left pending, and a
 pending build into a Databricks copy's relation does not block its reuse
-(`Warehouse::copy_outlasts_pending_builds`, #271).
+(`Warehouse::copy_outlasts_pending_builds`, #271). These captures are
+automatic FULL copies; the same rule for direct MERGE and snapshot copies
+is a local assumption until a hosted capture shows it.
 These calls execute no DDL or Confirm, and complete physical bags/history remain
 unchanged. The local public regressions assert those decisions and the retained
 hosted/local differences; they do not claim exact whole91 hosted replay.

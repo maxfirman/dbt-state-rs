@@ -932,7 +932,7 @@ pub(crate) async fn resolve_producers(
             )
             .await?;
         input.read_seq = Some(read_seq);
-        input.pending_build_grant = pending.latest_build_grant;
+        input.pending_builds = pending.builds;
         // Which rows it holds, by the one overlap rule for a relation
         // (`Store::rows_unknown`, #271).
         input.held = match build {
@@ -1225,10 +1225,12 @@ async fn seed_copy_source(
             .await?;
         let read = page.len() as i64;
         for candidate in page.into_iter().filter(|c| lookup.admits(&c.target_table)) {
-            // A load whose table may hold other rows is no source (#271).
+            // A load whose table another write may have replaced, pending
+            // or overlapping it, is no source, as for a SQL equivalent
+            // (`equivalent_relation_overwritten`, #271).
             let current = store.execution_by_id(org_id, candidate.id).await?;
             if let Some(current) = current {
-                if !store.rows_unknown(org_id, &current).await?
+                if !store.overlapping_write(org_id, &current).await?
                     && holds_its_build(store, org_id, &current).await?
                 {
                     return Ok(Some(candidate));

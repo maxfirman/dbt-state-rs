@@ -204,13 +204,16 @@ Target relation history, current upstream producers and current copy sources.
 > (`Store::overlapping_write`), on Databricks except a pending build,
 > which hosted reuses the copy over (`databricks_copy_recovery.jsonl`
 > entries 38, 43, 50; `databricks_submit_copy_controls.jsonl` entries
-> 77–89); a competing copy still counts. A seed copy also holds its load
+> 77–89, automatic FULL copies; for direct copies a local assumption); a
+> competing copy still counts. A seed copy also holds its load
 > only while no write to the load's table came between the load and the
 > copy (`Store::held_build`). A pending build into an ordinary build's
 > relation is not waited for ("a pending row is not State history"), but
-> a build into an input granted after a build read it, still pending, may
-> have replaced the rows read: that is drift (`InputTable::read_seq`,
-> `pending_build_grant`). A data test has no Target relation and is not
+> a build into an input granted after a build read it (or after a record
+> of it arrived, or through a Stand-in), still pending, may have replaced
+> the rows read: that is drift, and a producer change when its logic
+> differs (`InputTable::read_seq`, `pending_builds`). A seed copy source,
+> like a SQL equivalent, has no other write pending or overlapping it. A data test has no Target relation and is not
 > checked. Each input is recorded with the execution whose rows it held
 > when the submit read it (`InputTable::held`: the relation's current
 > ordinary build, or for a copy the build it holds, or the copy itself
@@ -228,12 +231,15 @@ Target relation history, current upstream producers and current copy sources.
 > it names a producer only when the writes identify it: the relation's
 > confirmed writes and the batch's builds at exactly its epoch, as hosted
 > reads a recorded consumer (`databricks_producer_policy.jsonl` entries 39,
-> 44). One gives the producer and the rows; several give the producer
-> they share and unknown rows. Writes of different producers there, a
-> write no epoch places, or, with none there, a write at a later epoch
-> leave the producer unknown (`Producer::Unknown`, a change from every
-> producer, never an External modification); with no write there or later
-> the read saw no recorded write's rows. An input
+> 44), with every write no epoch places (pending, or confirmed without
+> one). A write the server learned of only after the record's completion
+> epoch may have been in flight during the read and identifies nothing.
+> When all are known and share one logic, that is the producer; the rows
+> are the one write's at the epoch, or unknown (a same-logic data change,
+> which Lag tolerance covers). Otherwise, or with none at the epoch but one
+> later, the producer is unknown (`Producer::Unknown`, a change from every
+> producer, never an External modification); with no write there, later
+> or unplaced, the read saw no recorded write's rows. An input
 > recorded without rows (before this amendment) is judged by its epoch.
 Logical UID histories and immutable copy ancestry at a child's submit time
 retain their separate ordering semantics.

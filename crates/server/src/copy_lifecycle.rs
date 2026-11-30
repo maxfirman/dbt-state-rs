@@ -398,7 +398,7 @@ pub(crate) fn adopt_current_inputs(anchor: &mut ExecutionRow, current: &[InputTa
                 read_copy: None,
                 held: crate::store::HeldRows::Unrecorded,
                 read_seq: None,
-                pending_build_grant: None,
+                pending_builds: Vec::new(),
             })
             .collect();
     }

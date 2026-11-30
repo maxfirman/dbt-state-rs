@@ -211,10 +211,9 @@ Do not weaken these without new evidence.
   the outdated upstream. A RecordExecutions read names a producer only
   from the writes at exactly its epoch (all of them), as hosted does
   (`databricks_producer_policy.jsonl` 39, 44); otherwise its producer is
-  unknown, never "no build". Open: a build that reports the very epoch a
-  recorded consumer read, though granted after the consumer finished, is
-  still read as its producer; the epoch cannot show otherwise, and a build
-  reporting an epoch before its own grant is not a real client's. One overlap rule (`Store::rows_unknown`) covers
+  unknown, never "no build". A history write the server learned of after
+  the record's completion epoch (server clock against warehouse epoch)
+  identifies nothing: clock skew can only cost a rebuild. One overlap rule (`Store::rows_unknown`) covers
   a relation reused, read as an upstream, or offered as a copy source. A
   build into an input granted after a build read it, still pending, is
   drift for that build; one granted before the read is not waited for
@@ -222,8 +221,9 @@ Do not weaken these without new evidence.
   abandoned write costs each consumer one rebuild. Open: a build pending at
   the read that writes the same epoch and never confirms is not seen.
   Hosted Databricks reuses a copy over pending builds
-  (`databricks_copy_recovery.jsonl` 38, 43, 50; controls 77–89); Snowflake
-  still refuses it, unverified against hosted. Within Lag tolerance, a reuse over an upstream
+  (`databricks_copy_recovery.jsonl` 38, 43, 50; controls 77–89, automatic
+  FULL copies; for direct MERGE and snapshot copies a local assumption);
+  Snowflake still refuses it, unverified against hosted. Within Lag tolerance, a reuse over an upstream
   rebuilt at its recorded epoch is described as stale; hosted's wording for
   that equal-epoch case is unverified (open). An abandoned copy that is never confirmed keeps that relation
   rebuilding: no request id shows the copy will not write.

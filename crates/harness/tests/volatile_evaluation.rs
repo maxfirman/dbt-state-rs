@@ -416,7 +416,7 @@ async fn persisted_execution(server: &support::TestServer, request_id: &str) -> 
     for input in object["input_tables"].as_array_mut().into_iter().flatten() {
         let input = input.as_object_mut().unwrap();
         input.remove("read_seq");
-        input.remove("pending_build_grant");
+        input.remove("pending_builds");
     }
     row
 }

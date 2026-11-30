@@ -821,6 +821,10 @@ impl Warehouse {
     /// unconfirmed probe builds into a confirmed copy
     /// (`databricks_submit_copy_controls.jsonl` entries 77–89). A pending
     /// copy into it still counts: no capture shows hosted reusing over one.
+    /// Those captures are automatic FULL copies; applying the rule to
+    /// direct (RegisterClone) MERGE and snapshot copies too is a local
+    /// assumption until a hosted capture shows it
+    /// (`databricks_precopy.rs::shared_analyzed_merge_and_check_snapshot_adopt_then_rebuild`).
     pub(crate) fn copy_outlasts_pending_builds(self) -> bool {
         self == Self::Databricks
     }

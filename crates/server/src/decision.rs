@@ -9,7 +9,7 @@
 
 use crate::query_cache as qc;
 use crate::query_cache::ModelExecutionType;
-use crate::store::{ExecutionRow, InputTable};
+use crate::store::{ExecutionRow, InputTable, Producer};
 
 /// stale_upstream_policy values (shared.proto StaleUpstreamPolicy).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1128,8 +1128,27 @@ pub(crate) fn upstream_freshness<'a>(
         let first_recorded = recorded.next();
         let ambiguous_recorded = recorded.next().is_some();
         let recorded_epoch = first_recorded.and_then(|t| t.last_modified_epoch);
-        let producer_changed =
-            first_recorded.is_some_and(|recorded| recorded.producer.changed_to(&current.producer));
+        // The builds into the input granted after the build read it, still
+        // pending (#271): any may have replaced the rows read, whatever epoch
+        // the input reports, and one of other logic changes its producer.
+        let pending_since_read: Vec<_> = first_recorded
+            .and_then(|recorded| recorded.read_seq)
+            .map(|read| {
+                current
+                    .pending_builds
+                    .iter()
+                    .filter(|build| build.grant > read)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let producer_changed = first_recorded.is_some_and(|recorded| {
+            recorded.producer.changed_to(&current.producer)
+                || pending_since_read.iter().any(|build| {
+                    recorded
+                        .producer
+                        .changed_to(&Producer::Build(build.producer.clone()))
+                })
+        });
         let (is_drift, unprovable) = match (
             current.last_modified_epoch,
             recorded_epoch,
@@ -1155,13 +1174,7 @@ pub(crate) fn upstream_freshness<'a>(
             // A build into the input was granted after the build read it
             // and is still pending (#271): it may have replaced the rows
             // read, whatever epoch the input reports.
-            (Some(_), Some(_), false)
-                if !producer_changed
-                    && current
-                        .pending_build_grant
-                        .zip(first_recorded.and_then(|recorded| recorded.read_seq))
-                        .is_some_and(|(granted, read)| granted > read) =>
-            {
+            (Some(_), Some(_), false) if !producer_changed && !pending_since_read.is_empty() => {
                 (true, false)
             }
             (Some(cur), Some(rec), false) => (cur > rec, false),
@@ -1284,7 +1297,6 @@ pub fn node_body_hash_of(req: &qc::SubmitEnrichedSqlRequest) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::Producer;
 
     fn ctx<'a>(tables: &'a [InputTable]) -> SubmitContext<'a> {
         SubmitContext {

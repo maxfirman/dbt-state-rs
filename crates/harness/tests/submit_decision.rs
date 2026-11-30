@@ -1293,3 +1293,27 @@ async fn a_seed_copy_whose_source_was_replaced_before_it_confirmed_holds_no_know
         "ci's A is not copied from dev",
     );
 }
+
+/// Prod's seed table holds A with a load of B granted and pending: B may
+/// already have written it, so dev's A is loaded, not copied from prod
+/// (#271).
+#[tokio::test]
+async fn a_seed_table_with_a_pending_load_is_no_copy_source() {
+    let db = TestDatabase::new("submit_decision").await;
+    let state = db.state(false).await;
+    let store = &state.store;
+    load(store, environment_seed("prod").values("a"), BUILT).await;
+    let pending = submit_values(
+        store,
+        environment_seed("prod").values("b").own_epoch(Some(BUILT)),
+    )
+    .await;
+    assert!(
+        matches!(pending, SubmitOutcome::Execute { .. }),
+        "prod loads B: {pending:?}"
+    );
+    expect_load(
+        submit_values(store, environment_seed("dev").values("a")).await,
+        "dev's A is not copied from prod",
+    );
+}

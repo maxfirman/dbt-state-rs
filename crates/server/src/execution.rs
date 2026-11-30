@@ -465,9 +465,14 @@ pub(crate) async fn record_batch(
         crate::submit_decision::resolve_producers(store, &mut evidence)
             .await
             .map_err(RecordError::Store)?;
-        resolve_recorded_reads(store, &mut evidence, &built_in_batch)
-            .await
-            .map_err(RecordError::Store)?;
+        resolve_recorded_reads(
+            store,
+            &mut evidence,
+            outcome.last_modified_epoch,
+            &built_in_batch,
+        )
+        .await
+        .map_err(RecordError::Store)?;
         let mut row = evidence.confirmed(outcome);
         row.id = Some(id);
         rows.push(row);
@@ -584,21 +589,29 @@ fn batch_builds(
 /// record has no grant, and may arrive after later writes of its inputs,
 /// so a read names a producer only when the writes identify it: the
 /// relation's confirmed writes in State history and the batch's builds at
-/// exactly the read's epoch. Hosted reads a recorded consumer as the
-/// producer builds at its input epochs (`databricks_producer_policy.jsonl`
-/// entries 39, 44). One such write gives the producer and the rows read;
-/// several give the producer they share and unknown rows. Otherwise the
-/// producer is unknown ([`Producer::Unknown`], never an External
-/// modification): writes of different producers at that epoch, a write no
-/// epoch places (pending, or confirmed without one), or, with none at that
-/// epoch, a write at a later epoch, which a client reporting it slightly
-/// early could have read. With no write at that epoch or later the read saw
-/// no recorded write's rows: a source, or an External modification. A read
-/// at an unknown epoch read no recorded build, as a later submit would also
-/// conclude ([`Producer::of`]).
+/// exactly the read's epoch, as hosted reads a recorded consumer
+/// (`databricks_producer_policy.jsonl` entries 39, 44), with every write
+/// no epoch places (pending, or confirmed without one). A granted history
+/// write whose confirmation the server learned of only after the record's
+/// own completion epoch `finished` may have been in flight during the read,
+/// so the read is not shown to be it (a recorded write completed at its
+/// epoch). When every such write is known and shares one logic,
+/// that is the producer, and the rows read are the one write's at the
+/// epoch, or unknown with several or with writes no epoch places: a
+/// possible change of data under the same logic, which Lag tolerance
+/// covers. Otherwise the producer is unknown ([`Producer::Unknown`], a
+/// change from every producer, never an External modification), as with
+/// none at the epoch but a write at a later one, which a client reporting
+/// it slightly early could have read. With no write at the epoch or later,
+/// and none unplaced, the read saw no recorded write's rows: a source, or
+/// an External modification. A read at an unknown epoch read no recorded
+/// build, as a later submit would also conclude ([`Producer::of`]). The
+/// read precedes every write granted after the record arrived
+/// ([`InputTable::read_seq`], set by `resolve_producers`).
 async fn resolve_recorded_reads(
     store: &Store,
     evidence: &mut ExecutionEvidence,
+    finished: Option<i64>,
     batch: &HashMap<(String, BatchScope), BatchBuilds>,
 ) -> sqlx::Result<()> {
     let scope = BatchScope::of(evidence);
@@ -613,41 +626,71 @@ async fn resolve_recorded_reads(
     {
         input.producer = Producer::NoBuild;
         input.held = HeldRows::NoWrite;
-        // A record's read has no place in the write order.
-        input.read_seq = None;
+        input.pending_builds.clear();
         let Some(read) = input.last_modified_epoch else {
             continue;
         };
-        let (history, mut later, mut unplaced) = store
+        let (history, mut later, unplaced_history) = store
             .writes_read_at(&org_id, &input.name, namespace.as_deref(), &dialect, read)
             .await?;
-        let mut at: Vec<(String, HeldRows)> = Vec::new();
+        // Each write at the epoch: its logic and rows, `None` when it may not
+        // be the one read.
+        let mut at: Vec<Option<(String, HeldRows)>> = Vec::new();
         for write in &history {
-            let held = crate::submit_decision::held_by(store, &org_id, write).await?;
-            at.push((write.producer_identity(), held));
+            // A recorded write has no grant: it completed at its epoch.
+            let learned_after = write.inserted_pending == Some(true)
+                && finished
+                    .zip(write.confirmed_at_ms)
+                    .is_some_and(|(finished, confirmed)| confirmed > finished);
+            at.push(if learned_after {
+                None
+            } else {
+                let held = crate::submit_decision::held_by(store, &org_id, write).await?;
+                Some((write.producer_identity(), held))
+            });
         }
+        // Each write no epoch places: its logic, `None` when unknown.
+        let mut unplaced: Vec<Option<String>> = unplaced_history
+            .iter()
+            .map(|write| {
+                (write.status == "pending" && write.clone_source_table.is_none())
+                    .then(|| write.producer_identity())
+            })
+            .collect();
         for (identity, built, id) in batch
             .get(&(input.name.clone(), scope.clone()))
             .into_iter()
             .flatten()
         {
             match built {
-                Some(built) if *built == read => at.push((identity.clone(), HeldRows::Of(*id))),
+                Some(built) if *built == read => {
+                    at.push(Some((identity.clone(), HeldRows::Of(*id))))
+                }
                 Some(built) if *built > read => later = true,
                 Some(_) => {}
-                None => unplaced = true,
+                None => unplaced.push(None),
             }
         }
-        let unknown = || (Producer::Unknown, HeldRows::Unknown);
-        (input.producer, input.held) = match at.as_slice() {
-            _ if unplaced => unknown(),
-            [] if later => unknown(),
-            [] => continue,
-            [(identity, held)] => (Producer::Build(identity.clone()), *held),
-            [(identity, _), rest @ ..] if rest.iter().all(|(other, _)| other == identity) => {
-                (Producer::Build(identity.clone()), HeldRows::Unknown)
+        if at.is_empty() && unplaced.is_empty() {
+            if later {
+                (input.producer, input.held) = (Producer::Unknown, HeldRows::Unknown);
             }
-            _ => unknown(),
+            continue;
+        }
+        let logics: Option<Vec<&String>> = at
+            .iter()
+            .map(|write| write.as_ref().map(|(logic, _)| logic))
+            .chain(unplaced.iter().map(Option::as_ref))
+            .collect();
+        (input.producer, input.held) = match logics {
+            Some(logics) if !at.is_empty() && logics.iter().all(|logic| *logic == logics[0]) => (
+                Producer::Build(logics[0].clone()),
+                match (at.as_slice(), unplaced.is_empty()) {
+                    ([Some((_, held))], true) => *held,
+                    _ => HeldRows::Unknown,
+                },
+            ),
+            _ => (Producer::Unknown, HeldRows::Unknown),
         };
     }
     Ok(())

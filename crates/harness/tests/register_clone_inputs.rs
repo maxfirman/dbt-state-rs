@@ -2496,3 +2496,188 @@ async fn an_unknown_recorded_producer_is_not_an_external_modification() {
         "ready_to_execute"
     );
 }
+
+/// When prod's upstream's first build confirms, relative to a record of
+/// prod's downstream that read the upstream at that build's epoch.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum UpstreamBuild {
+    /// Pending when the record arrives, confirmed after the downstream
+    /// finished.
+    PendingAtTheRecord,
+    /// Confirmed before the record arrives, but after the downstream
+    /// finished.
+    ConfirmedAfterTheDownstream,
+    /// Confirmed before the downstream finished: the producer is known.
+    ConfirmedBeforeTheDownstream,
+}
+
+/// Prod's downstream, recorded reading its upstream at the epoch the
+/// upstream's first build reports. A build the server learned of only
+/// after the downstream finished may have been in flight during the read:
+/// whether the record arrives before or after its confirmation, dev's copy
+/// of the downstream rebuilds at zero Lag tolerance. A build confirmed
+/// before the downstream finished is what it read: dev reuses the copy.
+#[tokio::test]
+async fn a_record_names_a_build_only_when_it_finished_before_the_downstream() {
+    use UpstreamBuild::*;
+    for upstream_build in [
+        PendingAtTheRecord,
+        ConfirmedAfterTheDownstream,
+        ConfirmedBeforeTheDownstream,
+    ] {
+        let server = start_server().await;
+        let sc = Scenario::connect(&server).await.at(NOW);
+        let record = || async {
+            let stored = sc
+                .record([prod_downstream().record(transient_at(PROD_DN_EPOCH))])
+                .await
+                .expect("record");
+            assert_eq!(stored, 1);
+        };
+        if upstream_build == ConfirmedBeforeTheDownstream {
+            sc.at(PROD_UP_EPOCH + 1)
+                .build(upstream(PROD_SCHEMA, "UP"), PROD_UP_EPOCH)
+                .await;
+            record().await;
+        } else {
+            let build = sc.execute_id(upstream(PROD_SCHEMA, "UP")).await;
+            if upstream_build == PendingAtTheRecord {
+                record().await;
+            }
+            assert!(sc.confirm(&build, transient_at(PROD_UP_EPOCH)).await);
+            if upstream_build == ConfirmedAfterTheDownstream {
+                record().await;
+            }
+        }
+        assert_eq!(
+            dev_verdict_over(&sc, PROD_DN_EPOCH, PROD_UP_EPOCH, 0).await,
+            if upstream_build == ConfirmedBeforeTheDownstream {
+                "skip_execution"
+            } else {
+                "ready_to_execute"
+            },
+            "{upstream_build:?}"
+        );
+    }
+}
+
+/// Prod's downstream is recorded reading its upstream's build; after the
+/// record is acknowledged, a build of other SQL into the upstream is
+/// granted and stays pending. The record's read preceded that grant: the
+/// upstream's producer may have changed since, so dev's copy of the
+/// downstream rebuilds, even within Lag tolerance.
+#[tokio::test]
+async fn a_build_of_other_logic_granted_after_a_record_is_a_producer_change() {
+    for tolerance_seconds in [0, 1_000_000] {
+        let server = start_server().await;
+        let sc = Scenario::connect(&server).await.at(NOW);
+        sc.at(PROD_UP_EPOCH + 1)
+            .build(upstream(PROD_SCHEMA, "UP"), PROD_UP_EPOCH)
+            .await;
+        let stored = sc
+            .record([prod_downstream().record(transient_at(PROD_DN_EPOCH))])
+            .await
+            .expect("record");
+        assert_eq!(stored, 1);
+        sc.execute_id(
+            upstream(PROD_SCHEMA, "UP")
+                .sql("select id, v, 'other' as m from CDO_DEMO_DB.prod_state_demo.in_up")
+                .own_epoch(Some(PROD_UP_EPOCH)),
+        )
+        .await;
+        assert_eq!(
+            dev_verdict_over(&sc, PROD_DN_EPOCH, PROD_UP_EPOCH, tolerance_seconds).await,
+            "ready_to_execute",
+            "tolerance {tolerance_seconds} s"
+        );
+    }
+}
+
+/// Prod's downstream reads its upstream's build; then a build of other SQL
+/// into the upstream is granted and stays pending. Within an hour's Lag
+/// tolerance the downstream rebuilds, as it does once that build confirms:
+/// a pending build of other logic is a possible producer change.
+#[tokio::test]
+async fn a_pending_build_of_other_logic_is_not_covered_by_lag_tolerance() {
+    for confirmed in [false, true] {
+        let server = start_server().await;
+        let sc = Scenario::connect(&server).await.at(NOW);
+        sc.build(upstream(PROD_SCHEMA, "UP"), PROD_UP_EPOCH).await;
+        sc.build_with(prod_downstream(), transient_at(PROD_DN_EPOCH))
+            .await;
+        let other = sc
+            .execute_id(
+                upstream(PROD_SCHEMA, "UP")
+                    .sql("select id, v, 'other' as m from CDO_DEMO_DB.prod_state_demo.in_up")
+                    .own_epoch(Some(PROD_UP_EPOCH)),
+            )
+            .await;
+        if confirmed {
+            assert!(sc.confirm(&other, transient_at(PROD_UP_EPOCH)).await);
+        }
+        assert_eq!(
+            sc.verdict(
+                prod_downstream()
+                    .own_epoch(Some(PROD_DN_EPOCH))
+                    .tolerance_seconds(3_600)
+            )
+            .await,
+            "ready_to_execute",
+            "confirmed: {confirmed}"
+        );
+    }
+}
+
+/// Prod's upstream is built twice with the same SQL at one epoch, and
+/// prod's downstream is recorded reading it at that epoch, before or after
+/// the second build confirms. Either way the producer is that logic and
+/// the rows are either build's: within Lag tolerance the downstream is
+/// reused, and at zero tolerance it rebuilds.
+#[tokio::test]
+async fn a_record_over_same_logic_builds_is_judged_alike_in_either_order() {
+    for (recorded_first, tolerance_seconds) in
+        [(true, 3_600), (false, 3_600), (true, 0), (false, 0)]
+    {
+        let server = start_server().await;
+        let sc = Scenario::connect(&server).await.at(NOW);
+        let early = sc.at(PROD_UP_EPOCH + 1);
+        early
+            .build(upstream(PROD_SCHEMA, "UP"), PROD_UP_EPOCH)
+            .await;
+        let second = early
+            .execute_id(
+                upstream(PROD_SCHEMA, "UP")
+                    .upstream(&relation(PROD_SCHEMA, "IN_UP"), INPUT_EPOCH + 1)
+                    .own_epoch(Some(PROD_UP_EPOCH)),
+            )
+            .await;
+        let record = || async {
+            let stored = sc
+                .record([prod_downstream().record(transient_at(PROD_DN_EPOCH))])
+                .await
+                .expect("record");
+            assert_eq!(stored, 1);
+        };
+        if recorded_first {
+            record().await;
+        }
+        assert!(early.confirm(&second, transient_at(PROD_UP_EPOCH)).await);
+        if !recorded_first {
+            record().await;
+        }
+        assert_eq!(
+            sc.verdict(
+                prod_downstream()
+                    .own_epoch(Some(PROD_DN_EPOCH))
+                    .tolerance_seconds(tolerance_seconds)
+            )
+            .await,
+            if tolerance_seconds > 0 {
+                "skip_execution"
+            } else {
+                "ready_to_execute"
+            },
+            "recorded first: {recorded_first}, tolerance {tolerance_seconds} s"
+        );
+    }
+}

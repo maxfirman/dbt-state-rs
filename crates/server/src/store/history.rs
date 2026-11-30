@@ -114,8 +114,8 @@ impl Store {
 
     /// The writes of `target_table`'s relation in State history a
     /// historical read at `epoch` may have seen (#271): every confirmed one
-    /// at exactly that epoch, and whether one is confirmed at a later epoch,
-    /// or one no epoch places (pending, or confirmed without one).
+    /// at exactly that epoch, whether one is confirmed at a later epoch,
+    /// and every one no epoch places (pending, or confirmed without one).
     pub(crate) async fn writes_read_at(
         &self,
         org_id: &str,
@@ -123,7 +123,7 @@ impl Store {
         table_namespace: Option<&str>,
         dialect: &str,
         epoch: i64,
-    ) -> sqlx::Result<(Vec<ExecutionRow>, bool, bool)> {
+    ) -> sqlx::Result<(Vec<ExecutionRow>, bool, Vec<ExecutionRow>)> {
         let scope = |query: &mut QueryBuilder<'_, Postgres>| {
             query
                 .push(" FROM executions WHERE org_id = ")
@@ -153,12 +153,18 @@ impl Store {
         query
             .push(" AND last_modified_epoch > ")
             .push_bind(epoch)
-            .push("), EXISTS (SELECT 1");
-        scope(&mut query);
-        query.push(" AND last_modified_epoch IS NULL)");
-        let (later, unplaced) = query
-            .build_query_as::<(bool, bool)>()
+            .push(")");
+        let later = query
+            .build_query_scalar::<bool>()
             .fetch_one(&self.pool)
+            .await?;
+        let mut query = QueryBuilder::new("SELECT ");
+        query.push(ExecutionRow::COLUMNS);
+        scope(&mut query);
+        query.push(" AND last_modified_epoch IS NULL ORDER BY id");
+        let unplaced = query
+            .build_query_as::<ExecutionRow>()
+            .fetch_all(&self.pool)
             .await?;
         Ok((at, later, unplaced))
     }
@@ -851,8 +857,7 @@ impl Store {
     }
 
     /// The writes to `target_table`'s relation still pending (#271):
-    /// whether a copy is, and the latest grant of a build, in the write
-    /// order.
+    /// whether a copy is, and each build, with its grant and logic.
     pub(crate) async fn pending_writes_to(
         &self,
         org_id: &str,
@@ -860,26 +865,34 @@ impl Store {
         table_namespace: Option<&str>,
         dialect: &str,
     ) -> sqlx::Result<PendingWrites> {
-        let mut query = QueryBuilder::new(
-            "SELECT COALESCE(bool_or(clone_source_table IS NOT NULL), false), \
-             max(granted_seq) FILTER (WHERE clone_source_table IS NULL) \
-             FROM executions WHERE org_id = ",
-        );
+        let mut query = QueryBuilder::new("SELECT ");
         query
+            .push(ExecutionRow::COLUMNS)
+            .push(" FROM executions WHERE org_id = ")
             .push_bind(org_id)
             .push(" AND status = 'pending' AND warehouse_family = ")
             .push_bind(warehouse_family(dialect))
             .push(" AND NULLIF(table_namespace, '') IS NOT DISTINCT FROM ")
             .push_bind(crate::execution::non_blank_namespace(table_namespace))
             .push(" AND physical_target_key = ")
-            .push_bind(Warehouse::physical_scope_key(dialect, target_table));
-        let (copy, latest_build_grant) = query
-            .build_query_as::<(bool, Option<i64>)>()
-            .fetch_one(&self.pool)
+            .push_bind(Warehouse::physical_scope_key(dialect, target_table))
+            .push(" ORDER BY id");
+        let rows = query
+            .build_query_as::<ExecutionRow>()
+            .fetch_all(&self.pool)
             .await?;
         Ok(PendingWrites {
-            copy,
-            latest_build_grant,
+            copy: rows.iter().any(|row| row.clone_source_table.is_some()),
+            builds: rows
+                .iter()
+                .filter(|row| row.clone_source_table.is_none())
+                .filter_map(|row| {
+                    Some(PendingBuild {
+                        grant: row.granted_seq?,
+                        producer: row.producer_identity(),
+                    })
+                })
+                .collect(),
         })
     }
 

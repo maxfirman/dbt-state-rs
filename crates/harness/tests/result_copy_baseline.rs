@@ -124,7 +124,7 @@ impl<'a> History<'a> {
                 // per decision (#271).
                 if let Some(input) = input.as_object_mut() {
                     input.remove("read_seq");
-                    input.remove("pending_build_grant");
+                    input.remove("pending_builds");
                 }
             }
         }
